@@ -1,14 +1,17 @@
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
-use balancer::config::{self, Config, Role};
+use balancer::config::{self, Config, Risk, Role};
 use balancer::score::{self, Candidate, Selector};
 use balancer::store::{Snapshot, Store};
+use balancer::task::{PROJECT_FILE, Project, Task};
+use balancer::workspace::Workspace;
+use balancer::{checks, doctor, inspect};
 
 /// Picks the coding agent with the most credits to spare.
 #[derive(Parser)]
@@ -38,10 +41,22 @@ enum Cmd {
         /// Who wrote the code; required for a review
         #[arg(long)]
         author: Option<String>,
+        /// How much harm a mistake could do
+        #[arg(long, value_enum, default_value_t)]
+        risk: Risk,
         /// Read usage again instead of using recent readings
         #[arg(long)]
         refresh: bool,
     },
+    /// Check a project's uncommitted changes against a task
+    Check {
+        task: PathBuf,
+        /// The project
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
+    /// Test that each agent is locked in its sandbox (uses no credits)
+    Doctor,
 }
 
 fn main() -> Result<()> {
@@ -56,9 +71,76 @@ fn main() -> Result<()> {
         Cmd::Pick {
             role,
             author,
+            risk,
             refresh,
-        } => pick(&Config::load(&path)?, role, author.as_deref(), refresh),
+        } => pick(
+            &Config::load(&path)?,
+            role,
+            author.as_deref(),
+            risk,
+            refresh,
+        ),
+        Cmd::Check { task, repo } => check(&task, &repo),
+        Cmd::Doctor => examine(&Config::load(&path)?),
     }
+}
+
+fn check(task: &Path, repo: &Path) -> Result<()> {
+    let text =
+        std::fs::read_to_string(task).with_context(|| format!("cannot read {}", task.display()))?;
+    let task = Task::parse(&text).context("invalid task")?;
+    let workspace = Workspace::of_checkout(repo)?;
+    let project = Project::parse(&workspace.base_file(PROJECT_FILE)?)
+        .with_context(|| format!("invalid {PROJECT_FILE}"))?;
+    let changes = workspace.changes()?;
+    let report = inspect::inspect(&task, &project, &changes)?;
+    println!("Task: {}", task.title);
+    println!("Risk: {:?}", report.risk);
+    for concern in &report.concerns {
+        println!("CHECK  {concern}");
+    }
+    for problem in &report.problems {
+        println!("FAIL   {problem}");
+    }
+    ensure!(
+        report.problems.is_empty(),
+        "the change breaks the task's rules"
+    );
+    let mut failed = false;
+    for outcome in checks::run(&project, &workspace, &changes.id)? {
+        println!(
+            "{}   {}",
+            if outcome.passed { "PASS" } else { "FAIL" },
+            outcome.name
+        );
+        if !outcome.passed {
+            failed = true;
+            println!("{}", outcome.output);
+        }
+    }
+    ensure!(!failed, "a check failed");
+    Ok(())
+}
+
+fn examine(config: &Config) -> Result<()> {
+    let mut failed = false;
+    for (name, agent) in config.agents.iter().filter(|(_, a)| a.enabled) {
+        match doctor::examine(name, agent) {
+            Ok(problems) if problems.is_empty() => println!("PASS   {name}"),
+            Ok(problems) => {
+                failed = true;
+                for problem in problems {
+                    println!("FAIL   {name}: {problem}");
+                }
+            }
+            Err(e) => {
+                failed = true;
+                println!("FAIL   {name}: {e:#}");
+            }
+        }
+    }
+    ensure!(!failed, "the sandbox is not safe to use");
+    Ok(())
 }
 
 fn init(path: &PathBuf) -> Result<()> {
@@ -118,7 +200,13 @@ fn status(config: &Config, refresh: bool) -> Result<()> {
     Ok(())
 }
 
-fn pick(config: &Config, role: Role, author: Option<&str>, refresh: bool) -> Result<()> {
+fn pick(
+    config: &Config,
+    role: Role,
+    author: Option<&str>,
+    risk: Risk,
+    refresh: bool,
+) -> Result<()> {
     if let Some(author) = author {
         ensure!(
             config.agents.contains_key(author),
@@ -136,22 +224,28 @@ fn pick(config: &Config, role: Role, author: Option<&str>, refresh: bool) -> Res
         readings: &snapshot.readings,
         last_picked: &last_picked,
         now: Timestamp::now(),
+        risk,
     };
 
     let picked = selector.pick(role, author);
     if let Some(pick) = &picked {
-        println!("Pick: {}", describe(config, &pick.agent));
-        if role == Role::Review {
-            check_family(&pick.agent);
+        for agent in &pick.agents {
+            println!("Pick: {}", describe(config, agent));
+            if role == Role::Review {
+                check_family(agent);
+            }
         }
-        if let Some(reviewer) = &pick.reviewer {
+        for reviewer in &pick.reviewers {
             println!("Reviewer: {}", describe(config, reviewer));
             check_family(reviewer);
         }
     }
     println!("\nOthers:");
     for name in config.agents.keys() {
-        if picked.as_ref().is_some_and(|p| p.agent.name == *name) {
+        if picked
+            .as_ref()
+            .is_some_and(|p| p.agents.iter().any(|a| a.name == *name))
+        {
             continue;
         }
         match selector.check(name, role, author) {
@@ -160,8 +254,11 @@ fn pick(config: &Config, role: Role, author: Option<&str>, refresh: bool) -> Res
         }
     }
     let Some(pick) = picked else {
-        if role == Role::Code && !selector.rank(role, author).is_empty() {
-            bail!("no other agent is available to review the code");
+        if matches!(role, Role::Code | Role::Review) && !selector.rank(role, author).is_empty() {
+            match risk {
+                Risk::High => bail!("high risk needs two reviewers, one with a high skill level"),
+                _ => bail!("no other agent is available to review the code"),
+            }
         }
         let reset = snapshot
             .readings
@@ -177,9 +274,10 @@ fn pick(config: &Config, role: Role, author: Option<&str>, refresh: bool) -> Res
             None => bail!("no agent can take this"),
         }
     };
-    let names: Vec<&str> = [Some(&pick.agent), pick.reviewer.as_ref()]
-        .into_iter()
-        .flatten()
+    let names: Vec<&str> = pick
+        .agents
+        .iter()
+        .chain(&pick.reviewers)
         .map(|c| c.name.as_str())
         .collect();
     store.record_picks(&names)

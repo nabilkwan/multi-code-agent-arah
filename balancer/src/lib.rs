@@ -1,5 +1,14 @@
+pub mod checks;
 pub mod config;
+pub mod doctor;
 pub mod exec;
+pub mod inspect;
+pub mod proxy;
+pub mod review;
+pub mod sandbox;
 pub mod score;
 pub mod store;
+pub mod task;
+pub mod temp;
 pub mod usage;
+pub mod workspace;

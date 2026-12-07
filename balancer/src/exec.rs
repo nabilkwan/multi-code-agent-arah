@@ -9,8 +9,27 @@ use anyhow::{Context, Result, bail};
 /// How long output may stay open after the command itself has ended.
 const DRAIN: Duration = Duration::from_secs(1);
 
-/// Runs a command without input and returns its stdout. On timeout, kills it and its children.
-pub fn run(mut command: Command, timeout: Duration) -> Result<String> {
+/// More than this is cut off, so a runaway program cannot fill the memory.
+const MAX_OUTPUT: u64 = 16 * 1024 * 1024;
+
+pub struct Output {
+    pub success: bool,
+    pub stdout: Vec<u8>,
+    pub truncated: bool,
+}
+
+/// Runs a command that must succeed and returns its stdout.
+pub fn run(command: Command, timeout: Duration) -> Result<String> {
+    let name = command.get_program().to_string_lossy().into_owned();
+    let output = output(command, timeout)?;
+    if !output.success {
+        bail!("{name} failed");
+    }
+    String::from_utf8(output.stdout).with_context(|| format!("{name} printed invalid text"))
+}
+
+/// Runs a command without input. On timeout, kills it and its children.
+pub fn output(mut command: Command, timeout: Duration) -> Result<Output> {
     let name = command.get_program().to_string_lossy().into_owned();
     let deadline = Instant::now() + timeout;
     let mut child = command
@@ -21,11 +40,14 @@ pub fn run(mut command: Command, timeout: Duration) -> Result<String> {
         .spawn()
         .with_context(|| format!("cannot start {name}"))?;
 
-    let mut stdout = child.stdout.take().context("no stdout")?;
+    let stdout = child.stdout.take().context("no stdout")?;
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
+        let result = stdout
+            .take(MAX_OUTPUT)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes);
         let _ = sender.send(result);
     });
 
@@ -41,15 +63,16 @@ pub fn run(mut command: Command, timeout: Duration) -> Result<String> {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    if !status.success() {
-        bail!("{name} failed ({status})");
-    }
     let Ok(bytes) = receiver.recv_timeout(DRAIN) else {
         kill_group(child.id());
         bail!("{name} left a process running");
     };
-    let bytes = bytes?;
-    String::from_utf8(bytes).with_context(|| format!("{name} printed invalid text"))
+    let stdout = bytes?;
+    Ok(Output {
+        success: status.success(),
+        truncated: stdout.len() as u64 >= MAX_OUTPUT,
+        stdout,
+    })
 }
 
 fn kill_group(id: u32) {

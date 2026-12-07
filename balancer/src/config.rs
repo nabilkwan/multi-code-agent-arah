@@ -17,7 +17,34 @@ pub enum Role {
     Fix,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    #[default]
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Risk {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
 impl Role {
+    /// Credits never make up for a model that is too weak.
+    pub fn min_level(self, risk: Risk) -> Level {
+        if risk == Risk::Low && self != Self::Review {
+            Level::Low
+        } else {
+            Level::Medium
+        }
+    }
+
     /// The author must not judge its own work.
     pub fn excludes_author(self) -> bool {
         matches!(self, Self::Review | Self::Test)
@@ -47,6 +74,8 @@ pub struct Agent {
     pub family: Option<String>,
     pub model: Option<String>,
     pub roles: Vec<Role>,
+    #[serde(default)]
+    pub level: Level,
     #[serde(default = "one")]
     pub weight: f64,
     pub bonus_start: Option<jiff::civil::Date>,

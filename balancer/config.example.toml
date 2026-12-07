@@ -9,23 +9,28 @@ stale_hours = 24       # how old a saved reading may be when a new one fails
 #   family  model family, used to find an independent reviewer (leave out if unknown)
 #   model   model to suggest for the agent
 #   roles   any of "plan", "code", "review", "test", "fix"
+#   level   skill: "low" (default), "medium" or "high". Reviews and normal tasks need medium,
+#           and a high-risk task also needs a reviewer with high
 #   weight  multiplies the score; above 1 gives a larger agent more of the work
 
 [agents.claude]
 reader = "claude"
 family = "anthropic"
+level = "high"
 roles = ["plan", "code", "review", "test", "fix"]
 
 [agents.antigravity]
 reader = "antigravity"
 binary = "agy"
 family = "google"
+level = "medium"
 roles = ["plan", "code", "review", "test", "fix"]
 
 [agents.kiro]
 reader = "kiro"
 binary = "kiro-cli"
 family = "amazon"
+level = "medium"
 model = "amazon-ergo"
 roles = ["plan", "code", "review", "test", "fix"]
 weight = 1.5

@@ -1,0 +1,429 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+
+use crate::config::{Level, Risk};
+
+pub const MAX_REJECTIONS: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    Approve,
+    Reject,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Blocking,
+    Minor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Finding {
+    pub severity: Severity,
+    pub file: String,
+    pub line: usize,
+    pub problem: String,
+    /// Proof: what to do, what should happen, and what happens instead.
+    #[serde(default)]
+    pub input: String,
+    #[serde(default)]
+    pub expected: String,
+    #[serde(default)]
+    pub actual: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Review {
+    pub verdict: Verdict,
+    #[serde(default)]
+    pub findings: Vec<Finding>,
+}
+
+impl Review {
+    /// `lines` holds the changed files and how many lines each has.
+    pub fn parse(json: &str, lines: &BTreeMap<String, usize>) -> Result<Self> {
+        let review: Self = serde_json::from_str(json).context("the review cannot be read")?;
+        for finding in &review.findings {
+            let place = format!("{}:{}", finding.file, finding.line);
+            let count = lines
+                .get(&finding.file)
+                .with_context(|| format!("{place}: the file was not changed"))?;
+            ensure!(
+                (1..=*count).contains(&finding.line),
+                "{place}: there is no such line"
+            );
+            ensure!(
+                !finding.problem.trim().is_empty(),
+                "{place}: no problem given"
+            );
+            if finding.severity == Severity::Blocking {
+                let proof = [&finding.input, &finding.expected, &finding.actual];
+                ensure!(
+                    proof.iter().all(|p| !p.trim().is_empty()),
+                    "{place}: a blocking finding needs proof"
+                );
+                ensure!(
+                    finding.expected.trim() != finding.actual.trim(),
+                    "{place}: the proof shows no difference"
+                );
+            }
+        }
+        let blocking = review
+            .findings
+            .iter()
+            .any(|f| f.severity == Severity::Blocking);
+        match review.verdict {
+            Verdict::Approve => ensure!(!blocking, "approved despite a blocking finding"),
+            Verdict::Reject => ensure!(blocking, "rejected without a blocking finding"),
+        }
+        Ok(review)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Person {
+    pub name: String,
+    pub level: Level,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    /// The author must hand in a change, or may dispute a rejection.
+    Author,
+    Review(Vec<String>),
+    Judge,
+    /// Stopped until the user decides.
+    Stuck(String),
+    /// Every reviewer approved. The user still has the final say.
+    Approved,
+}
+
+struct Rejection {
+    by: String,
+    findings: Vec<Finding>,
+    ruled: bool,
+}
+
+/// One task's path through review. Nothing here depends on an agent following instructions.
+pub struct Case {
+    author: String,
+    change: String,
+    reviewers: Vec<Person>,
+    approved: BTreeSet<String>,
+    rejection: Option<Rejection>,
+    rejected_changes: BTreeSet<String>,
+    rejections: u32,
+    status: Status,
+}
+
+impl Case {
+    pub fn new(author: &str) -> Self {
+        Self {
+            author: author.to_string(),
+            change: String::new(),
+            reviewers: Vec::new(),
+            approved: BTreeSet::new(),
+            rejection: None,
+            rejected_changes: BTreeSet::new(),
+            rejections: 0,
+            status: Status::Author,
+        }
+    }
+
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
+    /// What the author has to fix or dispute.
+    pub fn findings(&self) -> &[Finding] {
+        self.rejection.as_ref().map_or(&[], |r| &r.findings)
+    }
+
+    /// Starts a review of a change that passed the checks. Earlier approvals no longer count.
+    pub fn submit(&mut self, change: &str, risk: Risk, reviewers: Vec<Person>) -> Result<()> {
+        ensure!(self.status == Status::Author, "no change is expected now");
+        ensure!(!change.is_empty(), "the change has no id");
+        ensure!(
+            !self.rejected_changes.contains(change),
+            "this exact change was already rejected"
+        );
+        let names: BTreeSet<_> = reviewers.iter().map(|r| &r.name).collect();
+        ensure!(names.len() == reviewers.len(), "a reviewer is listed twice");
+        ensure!(!names.contains(&self.author), "the author cannot review");
+        ensure!(
+            reviewers.iter().all(|r| r.level >= Level::Medium),
+            "a reviewer's skill level is too low"
+        );
+        if risk == Risk::High {
+            ensure!(
+                reviewers.len() >= 2,
+                "a high-risk change needs two reviewers"
+            );
+            ensure!(
+                reviewers.iter().any(|r| r.level == Level::High),
+                "a high-risk change needs a highly skilled reviewer"
+            );
+        } else {
+            ensure!(!reviewers.is_empty(), "a change needs a reviewer");
+        }
+        self.change = change.to_string();
+        self.reviewers = reviewers;
+        self.approved.clear();
+        self.rejection = None;
+        self.next_review();
+        Ok(())
+    }
+
+    pub fn review(&mut self, by: &str, change: &str, review: Review) -> Result<()> {
+        let Status::Review(waiting) = &self.status else {
+            bail!("no review is expected now");
+        };
+        ensure!(
+            waiting.iter().any(|w| w == by),
+            "{by} is not a waiting reviewer"
+        );
+        ensure!(
+            change == self.change,
+            "the review is for a different change"
+        );
+        match review.verdict {
+            Verdict::Approve => {
+                self.approved.insert(by.to_string());
+                self.next_review();
+            }
+            Verdict::Reject => {
+                self.rejections += 1;
+                self.rejection = Some(Rejection {
+                    by: by.to_string(),
+                    findings: review.findings,
+                    ruled: false,
+                });
+                self.status = if self.rejections >= MAX_REJECTIONS {
+                    Status::Stuck(format!("rejected {MAX_REJECTIONS} times"))
+                } else {
+                    Status::Author
+                };
+                self.rejected_changes.insert(self.change.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// The author disagrees with a rejection. Each one can be disputed once.
+    pub fn dispute(&mut self) -> Result<()> {
+        ensure!(self.status == Status::Author, "nothing can be disputed now");
+        let rejection = self.rejection.as_ref().context("nothing was rejected")?;
+        ensure!(!rejection.ruled, "this rejection was already upheld");
+        self.status = Status::Judge;
+        Ok(())
+    }
+
+    /// A strong third agent settles a dispute.
+    pub fn judge(&mut self, judge: &Person, uphold: bool) -> Result<()> {
+        ensure!(self.status == Status::Judge, "there is no dispute");
+        ensure!(judge.level == Level::High, "a judge must be highly skilled");
+        ensure!(judge.name != self.author, "the author cannot judge");
+        ensure!(
+            self.reviewers.iter().all(|r| r.name != judge.name),
+            "a reviewer of this change cannot judge it"
+        );
+        let mut rejection = self.rejection.take().context("nothing was rejected")?;
+        if uphold {
+            rejection.ruled = true;
+            self.rejection = Some(rejection);
+            self.status = Status::Author;
+        } else {
+            self.rejected_changes.remove(&self.change);
+            self.approved.insert(rejection.by);
+            self.next_review();
+        }
+        Ok(())
+    }
+
+    /// Nobody qualifies to settle the dispute, so the user must.
+    pub fn no_judge(&mut self) -> Result<()> {
+        ensure!(self.status == Status::Judge, "there is no dispute");
+        self.status = Status::Stuck("a disputed rejection needs your decision".into());
+        Ok(())
+    }
+
+    fn next_review(&mut self) {
+        let waiting: Vec<String> = self
+            .reviewers
+            .iter()
+            .filter(|r| !self.approved.contains(&r.name))
+            .map(|r| r.name.clone())
+            .collect();
+        self.status = if waiting.is_empty() {
+            Status::Approved
+        } else {
+            Status::Review(waiting)
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn person(name: &str, level: Level) -> Person {
+        Person {
+            name: name.into(),
+            level,
+        }
+    }
+    fn mid(name: &str) -> Person {
+        person(name, Level::Medium)
+    }
+    fn high(name: &str) -> Person {
+        person(name, Level::High)
+    }
+    fn approve() -> Review {
+        Review {
+            verdict: Verdict::Approve,
+            findings: vec![],
+        }
+    }
+    fn reject() -> Review {
+        Review {
+            verdict: Verdict::Reject,
+            findings: vec![],
+        }
+    }
+    fn started(risk: Risk, reviewers: Vec<Person>) -> Case {
+        let mut case = Case::new("author");
+        case.submit("v1", risk, reviewers).unwrap();
+        case
+    }
+
+    const REJECT: &str = r#"{"verdict":"reject","findings":[{"severity":"blocking","file":"a.rs","line":3,"problem":"p","input":"i","expected":"e","actual":"a"}]}"#;
+
+    #[test]
+    fn rejections_need_proof() {
+        let lines = BTreeMap::from([("a.rs".to_string(), 5)]);
+        assert!(Review::parse(REJECT, &lines).is_ok());
+        assert!(Review::parse(r#"{"verdict":"approve"}"#, &lines).is_ok());
+        for (from, to) in [
+            ("\"input\":\"i\"", "\"input\":\" \""),
+            (",\"actual\":\"a\"", ""),
+            ("\"actual\":\"a\"", "\"actual\":\"e\""),
+            ("\"line\":3", "\"line\":6"),
+            ("\"line\":3", "\"line\":0"),
+            ("a.rs", "b.rs"),
+            ("blocking", "minor"),
+            ("\"verdict\":\"reject\"", "\"verdict\":\"approve\""),
+            ("\"problem\":\"p\"", "\"problem\":\"\""),
+            ("{\"verdict\"", "Looks good! {\"verdict\""),
+        ] {
+            assert!(
+                Review::parse(&REJECT.replace(from, to), &lines).is_err(),
+                "{to}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_reviewer_must_approve() {
+        let mut case = started(Risk::High, vec![high("a"), mid("b")]);
+        case.review("a", "v1", approve()).unwrap();
+        assert_eq!(*case.status(), Status::Review(vec!["b".into()]));
+        assert!(case.review("a", "v1", approve()).is_err());
+        case.review("b", "v1", approve()).unwrap();
+        assert_eq!(*case.status(), Status::Approved);
+    }
+
+    #[test]
+    fn only_chosen_reviewers_count_and_only_for_this_change() {
+        let mut case = started(Risk::Normal, vec![mid("a")]);
+        assert!(case.review("author", "v1", approve()).is_err());
+        assert!(case.review("stranger", "v1", approve()).is_err());
+        assert!(case.review("a", "v2", approve()).is_err());
+        assert!(case.submit("v2", Risk::Normal, vec![mid("a")]).is_err());
+    }
+
+    #[test]
+    fn weak_review_teams_are_refused() {
+        for (risk, team) in [
+            (Risk::Normal, vec![]),
+            (Risk::Low, vec![person("a", Level::Low)]),
+            (Risk::Normal, vec![mid("author")]),
+            (Risk::High, vec![high("a")]),
+            (Risk::High, vec![mid("a"), mid("b")]),
+            (Risk::High, vec![high("a"), high("a")]),
+            (Risk::High, vec![high("a"), person("b", Level::Low)]),
+        ] {
+            assert!(Case::new("author").submit("v1", risk, team).is_err());
+        }
+    }
+
+    #[test]
+    fn a_fix_clears_earlier_approvals() {
+        let mut case = started(Risk::High, vec![high("a"), mid("b")]);
+        case.review("a", "v1", approve()).unwrap();
+        case.review("b", "v1", reject()).unwrap();
+        let team = || vec![high("a"), mid("b")];
+        assert!(case.submit("v1", Risk::High, team()).is_err());
+        case.submit("v2", Risk::High, team()).unwrap();
+        assert_eq!(*case.status(), Status::Review(vec!["a".into(), "b".into()]));
+    }
+
+    #[test]
+    fn three_rejections_stop_the_task() {
+        let mut case = started(Risk::Normal, vec![mid("a")]);
+        for next in ["v2", "v3"] {
+            let now = case.change.clone();
+            case.review("a", &now, reject()).unwrap();
+            case.submit(next, Risk::Normal, vec![mid("a")]).unwrap();
+        }
+        case.review("a", "v3", reject()).unwrap();
+        assert!(matches!(case.status(), Status::Stuck(_)));
+        assert!(case.submit("v4", Risk::Normal, vec![mid("a")]).is_err());
+        assert!(case.dispute().is_err());
+    }
+
+    #[test]
+    fn a_strong_outsider_settles_disputes() {
+        let mut case = started(Risk::Normal, vec![mid("a")]);
+        assert!(case.dispute().is_err());
+        case.review("a", "v1", reject()).unwrap();
+        case.dispute().unwrap();
+        for judge in [mid("c"), high("author"), high("a")] {
+            assert!(case.judge(&judge, false).is_err());
+        }
+        case.judge(&high("c"), false).unwrap();
+        assert_eq!(*case.status(), Status::Approved);
+    }
+
+    #[test]
+    fn an_upheld_rejection_must_be_fixed() {
+        let mut case = started(Risk::Normal, vec![mid("a")]);
+        case.review("a", "v1", reject()).unwrap();
+        case.dispute().unwrap();
+        case.judge(&high("c"), true).unwrap();
+        assert!(case.dispute().is_err());
+        assert!(case.submit("v1", Risk::Normal, vec![mid("a")]).is_err());
+        assert!(case.submit("v2", Risk::Normal, vec![mid("a")]).is_ok());
+    }
+
+    #[test]
+    fn overturning_does_not_replace_other_reviewers() {
+        let mut case = started(Risk::High, vec![high("a"), mid("b")]);
+        case.review("b", "v1", reject()).unwrap();
+        case.dispute().unwrap();
+        case.judge(&high("c"), false).unwrap();
+        assert_eq!(*case.status(), Status::Review(vec!["a".into()]));
+    }
+
+    #[test]
+    fn without_a_judge_the_user_decides() {
+        let mut case = started(Risk::Normal, vec![mid("a")]);
+        case.review("a", "v1", reject()).unwrap();
+        case.dispute().unwrap();
+        case.no_judge().unwrap();
+        assert!(matches!(case.status(), Status::Stuck(_)));
+    }
+}

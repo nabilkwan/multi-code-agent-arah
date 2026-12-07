@@ -2,11 +2,11 @@
 
 A system for running several coding agents in parallel while forcing every change through review before it reaches `main`. A Rust credit balancer shares the work between agents according to the credits each has left. [Arah Agent](https://github.com/Hazqeel09/arah-agent)'s swarm mode is optional, for runs that use a single provider.
 
-**Status:** Phase 1. The credit balancer shows usage and recommends an agent; it does not run tasks yet.
+**Status:** Phase 2, steps 1 to 4. The balancer recommends agents, checks changes and has a locked sandbox; it does not run tasks yet.
 
 ## Use the balancer
 
-Needs Rust, `tmux`, and the agent CLIs signed in.
+Needs Rust, `bubblewrap`, `git`, `socat`, `tmux`, and the agent CLIs signed in.
 
 ```sh
 cargo install --path balancer
@@ -14,7 +14,14 @@ balancer init                                  # create the config, then follow 
 balancer status                                # credits, reset times and scores
 balancer pick --role code                      # who should write it, and who reviews it
 balancer pick --role review --author kiro      # who should review Kiro's work
+balancer pick --role code --risk high          # risky work gets two reviewers
+balancer doctor                                # prove each agent is locked in (no credits used)
+balancer check task.toml                       # check uncommitted changes against a task
 ```
+
+If your config is from Phase 1, add a `level` to each agent, as in [config.example.toml](balancer/config.example.toml). Without one an agent counts as low.
+
+`check` needs a committed `.balancer.toml` with the project's checks ([this project's](.balancer.toml)) and a task file ([example](docs/task.example.toml)). Checks run offline, so run `cargo fetch` after adding a Rust package.
 
 ## How it works
 

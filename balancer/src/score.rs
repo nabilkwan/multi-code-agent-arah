@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 
-use crate::config::{Agent, Config, Role};
+use crate::config::{Agent, Config, Level, Risk, Role};
 use crate::usage::{Limit, LimitKind, Reading};
 
 /// Stops a reset that is minutes away from producing a huge score.
@@ -45,15 +45,17 @@ pub struct Candidate {
     pub name: String,
     pub score: f64,
     pub remaining: f64,
+    pub level: Level,
     /// The agent's family is known and differs from the author's.
     pub independent: bool,
 }
 
 #[derive(Debug)]
 pub struct Pick {
-    pub agent: Candidate,
-    /// Set for coding work, so a task never starts without a reviewer.
-    pub reviewer: Option<Candidate>,
+    /// Two for a high-risk review, otherwise one.
+    pub agents: Vec<Candidate>,
+    /// Set for coding work, so a task never starts without its reviewers.
+    pub reviewers: Vec<Candidate>,
 }
 
 pub struct Selector<'a> {
@@ -61,6 +63,7 @@ pub struct Selector<'a> {
     pub readings: &'a BTreeMap<String, Reading>,
     pub last_picked: &'a BTreeMap<String, Timestamp>,
     pub now: Timestamp,
+    pub risk: Risk,
 }
 
 impl Selector<'_> {
@@ -74,6 +77,10 @@ impl Selector<'_> {
         }
         if !agent.roles.contains(&role) {
             return Err("does not have this role".into());
+        }
+        let needed = role.min_level(self.risk);
+        if agent.level < needed {
+            return Err(format!("skill level {:?} is below {needed:?}", agent.level));
         }
         if role.excludes_author() && author == Some(name) {
             return Err("is the author".into());
@@ -96,6 +103,7 @@ impl Selector<'_> {
             name: name.to_string(),
             score: score(reading, agent.weight, self.now),
             remaining: left,
+            level: agent.level,
             independent: author
                 .and_then(|a| self.config.agents.get(a))
                 .is_some_and(|a| independent(a, agent)),
@@ -129,26 +137,37 @@ impl Selector<'_> {
         list
     }
 
-    pub fn pick(&self, role: Role, author: Option<&str>) -> Option<Pick> {
-        for agent in self.rank(role, author) {
-            if role != Role::Code {
-                return Some(Pick {
-                    agent,
-                    reviewer: None,
-                });
-            }
-            if let Some(reviewer) = self
-                .rank(Role::Review, Some(&agent.name))
-                .into_iter()
-                .next()
-            {
-                return Some(Pick {
-                    agent,
-                    reviewer: Some(reviewer),
-                });
-            }
+    /// A high-risk change needs two reviewers, at least one of them highly skilled.
+    pub fn reviewers(&self, author: &str) -> Option<Vec<Candidate>> {
+        let mut ranked = self.rank(Role::Review, Some(author));
+        if self.risk != Risk::High {
+            ranked.truncate(1);
+            return (!ranked.is_empty()).then_some(ranked);
         }
-        None
+        let lead = ranked.iter().position(|c| c.level == Level::High)?;
+        let lead = ranked.remove(lead);
+        let second = ranked.into_iter().next()?;
+        Some(vec![lead, second])
+    }
+
+    pub fn pick(&self, role: Role, author: Option<&str>) -> Option<Pick> {
+        if role == Role::Review {
+            let agents = self.reviewers(author?)?;
+            return Some(Pick {
+                agents,
+                reviewers: Vec::new(),
+            });
+        }
+        self.rank(role, author).into_iter().find_map(|agent| {
+            let reviewers = match role {
+                Role::Code => self.reviewers(&agent.name)?,
+                _ => Vec::new(),
+            };
+            Some(Pick {
+                agents: vec![agent],
+                reviewers,
+            })
+        })
     }
 }
 
@@ -195,7 +214,7 @@ mod tests {
     fn select<T>(agents: &[(&str, &str, f64, f64)], f: impl Fn(&mut Selector) -> T) -> T {
         let mut text = String::new();
         for (name, family, ..) in agents {
-            text += &format!("[agents.{name}]\nreader = \"claude\"\n");
+            text += &format!("[agents.{name}]\nreader = \"claude\"\nlevel = \"high\"\n");
             text += "roles = [\"plan\", \"code\", \"review\", \"test\", \"fix\"]\n";
             if !family.is_empty() {
                 text += &format!("family = \"{family}\"\n");
@@ -211,6 +230,7 @@ mod tests {
             readings: &readings,
             last_picked: &BTreeMap::new(),
             now: NOW,
+            risk: Risk::Normal,
         })
     }
     fn picked(
@@ -218,7 +238,9 @@ mod tests {
         role: Role,
         author: Option<&str>,
     ) -> Option<String> {
-        select(agents, |s| s.pick(role, author).map(|p| p.agent.name))
+        select(agents, |s| {
+            s.pick(role, author).map(|p| p.agents[0].name.clone())
+        })
     }
 
     #[test]
@@ -297,15 +319,15 @@ mod tests {
             Some("other")
         );
         let fallback = select(&agents[..2], |s| s.pick(Role::Review, Some("a")).unwrap());
-        assert!(!fallback.agent.independent);
+        assert!(!fallback.agents[0].independent);
     }
 
     #[test]
     fn code_needs_a_reviewer() {
         let agents = [("a", "x", 1.0, 0.5), ("b", "y", 0.1, 1.0)];
         let pick = select(&agents, |s| s.pick(Role::Code, None).unwrap());
-        assert_eq!(pick.agent.name, "a");
-        assert_eq!(pick.reviewer.unwrap().name, "b");
+        assert_eq!(pick.agents[0].name, "a");
+        assert_eq!(pick.reviewers[0].name, "b");
         assert_eq!(picked(&agents[..1], Role::Code, None), None);
     }
 
@@ -330,5 +352,67 @@ mod tests {
         };
         assert_eq!(order(&used), "b");
         assert_eq!(order(&BTreeMap::from([("b".to_string(), NOW)])), "a");
+    }
+
+    const TEAM: &str = r#"
+        [agents.strong]
+        reader = "claude"
+        level = "high"
+        roles = ["plan", "code", "review", "test", "fix"]
+        [agents.mid]
+        reader = "claude"
+        level = "medium"
+        roles = ["plan", "code", "review", "test", "fix"]
+        [agents.mid2]
+        reader = "claude"
+        level = "medium"
+        roles = ["plan", "code", "review", "test", "fix"]
+        [agents.weak]
+        reader = "claude"
+        roles = ["plan", "code", "review", "test", "fix"]
+    "#;
+
+    /// `weak` has by far the most credits to spare.
+    fn team(risk: Risk, role: Role, author: Option<&str>) -> Option<(Vec<String>, Vec<String>)> {
+        let config = Config::parse(TEAM).unwrap();
+        let readings = [("strong", 0.4), ("mid", 0.5), ("mid2", 0.3), ("weak", 1.0)]
+            .map(|(n, r)| (n.to_string(), reading(vec![shared(r, 0.5)])))
+            .into();
+        let names = |list: Vec<Candidate>| list.into_iter().map(|c| c.name).collect();
+        Selector {
+            config: &config,
+            readings: &readings,
+            last_picked: &BTreeMap::new(),
+            now: NOW,
+            risk,
+        }
+        .pick(role, author)
+        .map(|p| (names(p.agents), names(p.reviewers)))
+    }
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn credits_never_beat_skill() {
+        for role in [Role::Plan, Role::Code, Role::Test, Role::Fix] {
+            let (agents, _) = team(Risk::Normal, role, None).unwrap();
+            assert_eq!(agents, names(&["mid"]));
+        }
+        let (agents, reviewers) = team(Risk::Low, Role::Code, None).unwrap();
+        assert_eq!(agents, names(&["weak"]));
+        assert_eq!(reviewers, names(&["mid"]));
+        let (agents, _) = team(Risk::Low, Role::Review, Some("mid")).unwrap();
+        assert_eq!(agents, names(&["strong"]));
+    }
+
+    #[test]
+    fn high_risk_needs_two_reviewers_and_one_strong() {
+        let (agents, reviewers) = team(Risk::High, Role::Code, None).unwrap();
+        assert_eq!(agents, names(&["mid"]));
+        assert_eq!(reviewers, names(&["strong", "mid2"]));
+        let (agents, _) = team(Risk::High, Role::Review, Some("mid2")).unwrap();
+        assert_eq!(agents, names(&["strong", "mid"]));
+        assert!(team(Risk::High, Role::Review, Some("strong")).is_none());
     }
 }
