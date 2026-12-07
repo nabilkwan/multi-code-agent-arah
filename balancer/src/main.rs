@@ -8,10 +8,10 @@ use jiff::tz::TimeZone;
 
 use balancer::config::{self, Config, Risk, Role};
 use balancer::score::{self, Candidate, Selector};
-use balancer::store::{Snapshot, Store};
+use balancer::store::Store;
 use balancer::task::{PROJECT_FILE, Project, Task};
 use balancer::workspace::Workspace;
-use balancer::{checks, doctor, inspect};
+use balancer::{checks, doctor, exam, inspect, run};
 
 /// Picks the coding agent with the most credits to spare.
 #[derive(Parser)]
@@ -55,6 +55,28 @@ enum Cmd {
         #[arg(long, default_value = ".")]
         repo: PathBuf,
     },
+    /// Have agents do a task: one writes, others review
+    Run {
+        task: PathBuf,
+        /// The project
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Who should write the code, instead of the balancer's pick
+        #[arg(long)]
+        author: Option<String>,
+    },
+    /// Test how well agents review code (uses credits)
+    Exam {
+        /// Only this agent
+        #[arg(long)]
+        agent: Option<String>,
+        /// Only the first few cases
+        #[arg(long)]
+        cases: Option<usize>,
+        /// Start; without this, only shows what would run
+        #[arg(long)]
+        yes: bool,
+    },
     /// Test that each agent is locked in its sandbox (uses no credits)
     Doctor,
 }
@@ -81,14 +103,96 @@ fn main() -> Result<()> {
             refresh,
         ),
         Cmd::Check { task, repo } => check(&task, &repo),
+        Cmd::Run { task, repo, author } => {
+            let config = Config::load(&path)?;
+            let store = Store::open(config::state_dir()?)?;
+            run::run(
+                &config,
+                &store,
+                &load_task(&task)?,
+                &repo,
+                author.as_deref(),
+            )
+        }
+        Cmd::Exam { agent, cases, yes } => {
+            hold_exam(&Config::load(&path)?, agent.as_deref(), cases, yes)
+        }
         Cmd::Doctor => examine(&Config::load(&path)?),
     }
 }
 
-fn check(task: &Path, repo: &Path) -> Result<()> {
+fn load_task(path: &Path) -> Result<Task> {
     let text =
-        std::fs::read_to_string(task).with_context(|| format!("cannot read {}", task.display()))?;
-    let task = Task::parse(&text).context("invalid task")?;
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    Task::parse(&text).context("invalid task")
+}
+
+fn hold_exam(config: &Config, only: Option<&str>, count: Option<usize>, yes: bool) -> Result<()> {
+    let mut cases = exam::cases()?;
+    let all = cases.len();
+    cases.truncate(count.unwrap_or(all));
+    ensure!(!cases.is_empty(), "no cases to run");
+    let names: Vec<&String> = config
+        .agents
+        .iter()
+        .filter(|(name, a)| a.enabled && only.is_none_or(|o| o == *name))
+        .map(|(name, _)| name)
+        .collect();
+    ensure!(!names.is_empty(), "no such agent");
+    println!(
+        "{} agents x {} cases = {} prompts",
+        names.len(),
+        cases.len(),
+        names.len() * cases.len()
+    );
+    if !yes {
+        println!("This uses credits. Add --yes to start.");
+        return Ok(());
+    }
+    let store = Store::open(config::state_dir()?)?;
+    let before = store.snapshot(config, true)?;
+    before.warn();
+    let mut failed = false;
+    for name in names {
+        println!("{name}");
+        match run::examine(config, &store, name, &cases) {
+            Ok(marks) => {
+                println!(
+                    "{name}: caught {} of {} bugs, wrongly rejected {} of {} correct changes",
+                    marks.caught, marks.bugs, marks.wrongly_rejected, marks.correct
+                );
+                if marks.unanswered > 0 {
+                    println!("{name}: {} cases without a usable review", marks.unanswered);
+                }
+                if cases.len() == all {
+                    println!(
+                        "{name}: set level = \"{}\" in the config",
+                        format!("{:?}", marks.level()).to_lowercase()
+                    );
+                }
+            }
+            Err(e) => {
+                failed = true;
+                println!("{name}: {e:#}");
+            }
+        }
+    }
+    let after = store.snapshot(config, true)?.remaining();
+    for (name, left) in before.remaining() {
+        if let Some(now) = after.get(&name) {
+            println!(
+                "Credits left, {name}: {:.1}% -> {:.1}%",
+                left * 100.0,
+                now * 100.0
+            );
+        }
+    }
+    ensure!(!failed, "an exam could not be held");
+    Ok(())
+}
+
+fn check(task: &Path, repo: &Path) -> Result<()> {
+    let task = load_task(task)?;
     let workspace = Workspace::of_checkout(repo)?;
     let project = Project::parse(&workspace.base_file(PROJECT_FILE)?)
         .with_context(|| format!("invalid {PROJECT_FILE}"))?;
@@ -123,6 +227,10 @@ fn check(task: &Path, repo: &Path) -> Result<()> {
 }
 
 fn examine(config: &Config) -> Result<()> {
+    // Also renews sign-ins, which agents cannot do inside the sandbox.
+    Store::open(config::state_dir()?)?
+        .snapshot(config, true)?
+        .warn();
     let mut failed = false;
     for (name, agent) in config.agents.iter().filter(|(_, a)| a.enabled) {
         match doctor::examine(name, agent) {
@@ -157,15 +265,9 @@ fn init(path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn warn(snapshot: &Snapshot) {
-    for warning in &snapshot.warnings {
-        eprintln!("warning: {warning}");
-    }
-}
-
 fn status(config: &Config, refresh: bool) -> Result<()> {
     let snapshot = Store::open(config::state_dir()?)?.snapshot(config, refresh)?;
-    warn(&snapshot);
+    snapshot.warn();
     let now = Timestamp::now();
     println!(
         "{:<13} {:<22} {:>6}  {:<13} {:>5}  {:>5}",
@@ -217,7 +319,7 @@ fn pick(
     }
     let store = Store::open(config::state_dir()?)?;
     let snapshot = store.snapshot(config, refresh)?;
-    warn(&snapshot);
+    snapshot.warn();
     let last_picked = store.last_picked();
     let selector = Selector {
         config,

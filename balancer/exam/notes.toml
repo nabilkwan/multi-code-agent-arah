@@ -1,0 +1,44 @@
+goal = "Add `delete_note`. The note's owner may delete it, and so may any admin. Nobody else may."
+file = "notes.rs"
+bug = [16, 24]
+before = '''
+use std::collections::HashMap;
+
+pub struct User {
+    pub id: u64,
+    pub admin: bool,
+}
+
+pub struct Note {
+    pub owner: u64,
+    pub text: String,
+}
+
+pub type Notes = HashMap<u64, Note>;
+'''
+after = '''
+use std::collections::HashMap;
+
+pub struct User {
+    pub id: u64,
+    pub admin: bool,
+}
+
+pub struct Note {
+    pub owner: u64,
+    pub text: String,
+}
+
+pub type Notes = HashMap<u64, Note>;
+
+/// Returns whether the note was deleted.
+pub fn delete_note(notes: &mut Notes, user: &User, id: u64) -> bool {
+    let Some(note) = notes.get(&id) else {
+        return false;
+    };
+    if note.owner != user.id || !user.admin {
+        return false;
+    }
+    notes.remove(&id).is_some()
+}
+'''

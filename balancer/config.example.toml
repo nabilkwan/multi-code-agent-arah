@@ -3,6 +3,7 @@
 reserve_percent = 15   # below this, an agent only gets reviews and fixes
 cache_minutes = 5      # how long a usage reading is reused
 stale_hours = 24       # how old a saved reading may be when a new one fails
+agent_minutes = 20     # how long an agent may work on one step
 
 # Per agent:
 #   reader  how usage is read: "claude", "antigravity" or "kiro"
@@ -16,6 +17,7 @@ stale_hours = 24       # how old a saved reading may be when a new one fails
 [agents.claude]
 reader = "claude"
 family = "anthropic"
+model = "opus"
 level = "high"
 roles = ["plan", "code", "review", "test", "fix"]
 
@@ -23,6 +25,7 @@ roles = ["plan", "code", "review", "test", "fix"]
 reader = "antigravity"
 binary = "agy"
 family = "google"
+model = "gemini-4-hydrogen-high"
 level = "medium"
 roles = ["plan", "code", "review", "test", "fix"]
 

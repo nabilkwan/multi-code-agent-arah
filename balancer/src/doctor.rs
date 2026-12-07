@@ -6,6 +6,7 @@ use anyhow::{Result, ensure};
 use crate::config::{Agent, ReaderKind};
 use crate::sandbox::{Access, Login, Sandbox, find_binary};
 use crate::temp::TempDir;
+use crate::text;
 use crate::usage::{antigravity, claude};
 
 const TIMEOUT: Duration = Duration::from_secs(90);
@@ -62,11 +63,14 @@ pub fn examine(name: &str, agent: &Agent) -> Result<Vec<String>> {
         ReaderKind::Kiro => &["chat", "--list-models"],
     };
     let file = binary.file_name().unwrap_or_default().to_string_lossy();
-    let program: Vec<&str> = std::iter::once(&*file)
-        .chain(args.iter().copied())
-        .collect();
-    if !sandbox().run(&program, TIMEOUT)?.output.success {
-        lines.push("the agent does not start in the sandbox".into());
+    let show_errors = ["sh", "-c", r#"exec "$@" 2>&1"#, "sh", &*file];
+    let output = sandbox()
+        .run(&[&show_errors, args].concat(), TIMEOUT)?
+        .output;
+    if !output.success {
+        let said = text::clean(&String::from_utf8_lossy(&output.stdout));
+        let said = text::tail(said.trim(), 200);
+        lines.push(format!("the agent does not start in the sandbox: {said}"));
     }
     Ok(lines)
 }

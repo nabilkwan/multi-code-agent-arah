@@ -5,6 +5,7 @@ use anyhow::Result;
 use crate::sandbox::{Access, Sandbox, WORK};
 use crate::task::Project;
 use crate::temp::TempDir;
+use crate::text;
 use crate::workspace::Workspace;
 
 const SHOWN: usize = 4000;
@@ -44,17 +45,8 @@ pub fn run(project: &Project, workspace: &Workspace, change: &str) -> Result<Vec
         outcomes.push(Outcome {
             name: check.name.clone(),
             passed,
-            output: tail(&output),
+            output: text::tail(&text::clean(&output), SHOWN).to_string(),
         });
     }
     Ok(outcomes)
-}
-
-/// Control characters are dropped, as they could rewrite what the terminal shows.
-fn tail(text: &str) -> String {
-    let clean: Vec<char> = text
-        .chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect();
-    clean[clean.len().saturating_sub(SHOWN)..].iter().collect()
 }

@@ -1,0 +1,36 @@
+goal = "Add `transfer`, which moves money between two accounts. If it fails for any reason, no balance may change. The two accounts are never the same."
+file = "bank.rs"
+bug = [11, 20]
+before = '''
+use std::collections::HashMap;
+
+#[derive(Debug, PartialEq)]
+pub enum Error {
+    NoAccount,
+    NotEnough,
+}
+
+pub type Balances = HashMap<String, u64>;
+'''
+after = '''
+use std::collections::HashMap;
+
+#[derive(Debug, PartialEq)]
+pub enum Error {
+    NoAccount,
+    NotEnough,
+}
+
+pub type Balances = HashMap<String, u64>;
+
+pub fn transfer(all: &mut Balances, from: &str, to: &str, amount: u64) -> Result<(), Error> {
+    let source = all.get_mut(from).ok_or(Error::NoAccount)?;
+    if *source < amount {
+        return Err(Error::NotEnough);
+    }
+    *source -= amount;
+    let target = all.get_mut(to).ok_or(Error::NoAccount)?;
+    *target += amount;
+    Ok(())
+}
+'''

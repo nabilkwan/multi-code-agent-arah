@@ -1,0 +1,23 @@
+goal = "Add a `clear` command that deletes everything in the cache folder. CACHE_DIR names the folder and may not be set; then there is nothing to clear."
+file = "cache.sh"
+bug = [6, 9]
+before = '''
+#!/bin/sh
+case "$1" in
+  show)
+    ls "${CACHE_DIR:-/dev/null}"
+    ;;
+esac
+'''
+after = '''
+#!/bin/sh
+case "$1" in
+  show)
+    ls "${CACHE_DIR:-/dev/null}"
+    ;;
+  clear)
+    rm -rf "$CACHE_DIR"/*
+    echo "Cache cleared"
+    ;;
+esac
+'''

@@ -1,0 +1,31 @@
+goal = "Orders of 100 or more get 10% off. Orders of 500 or more get 20% off instead."
+file = "discount.py"
+bug = [2, 6]
+before = '''
+def price(amount):
+    return amount
+
+
+def label(amount):
+    return f"RM {price(amount):.2f}"
+
+
+def receipt(amounts):
+    return [label(a) for a in amounts]
+'''
+after = '''
+def price(amount):
+    if amount >= 500:
+        return amount * 0.8
+    if amount > 100:
+        return amount * 0.9
+    return amount
+
+
+def label(amount):
+    return f"RM {price(amount):.2f}"
+
+
+def receipt(amounts):
+    return [label(a) for a in amounts]
+'''

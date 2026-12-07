@@ -90,6 +90,8 @@ pub struct Config {
     pub cache_minutes: u32,
     #[serde(default = "stale_hours")]
     pub stale_hours: u32,
+    #[serde(default = "agent_minutes")]
+    pub agent_minutes: u32,
     pub agents: BTreeMap<String, Agent>,
 }
 
@@ -108,6 +110,9 @@ fn cache_minutes() -> u32 {
 fn stale_hours() -> u32 {
     24
 }
+fn agent_minutes() -> u32 {
+    20
+}
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
@@ -115,6 +120,10 @@ impl Config {
         ensure!(
             (0.0..100.0).contains(&config.reserve_percent),
             "reserve_percent must be from 0 to below 100"
+        );
+        ensure!(
+            (1..=120).contains(&config.agent_minutes),
+            "agent_minutes must be from 1 to 120"
         );
         for (name, agent) in &config.agents {
             ensure!(

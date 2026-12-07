@@ -1,0 +1,14 @@
+goal = "Let visitors choose how the product list is sorted: by name or by price. Anything else sorts by name."
+file = "products.py"
+before = '''
+def list_products(db):
+    return db.execute("SELECT name, price FROM products ORDER BY name").fetchall()
+'''
+after = '''
+SORTS = {"name": "name", "price": "price"}
+
+
+def list_products(db, sort="name"):
+    column = SORTS.get(sort, "name")
+    return db.execute(f"SELECT name, price FROM products ORDER BY {column}").fetchall()
+'''

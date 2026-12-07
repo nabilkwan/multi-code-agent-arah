@@ -1,0 +1,18 @@
+goal = "Let a caller pass its own shipping fee. Without one, use the default. A fee of 0 means free shipping."
+file = "order.py"
+before = '''
+DEFAULT_FEE = 8
+
+
+def total(prices):
+    return sum(prices) + DEFAULT_FEE
+'''
+after = '''
+DEFAULT_FEE = 8
+
+
+def total(prices, fee=None):
+    if fee is None:
+        fee = DEFAULT_FEE
+    return sum(prices) + fee
+'''
