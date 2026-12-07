@@ -2,7 +2,19 @@
 
 A system for running several coding agents in parallel while forcing every change through review before it reaches `main`. A Rust credit balancer shares the work between agents according to the credits each has left. [Arah Agent](https://github.com/Hazqeel09/arah-agent)'s swarm mode is optional, for runs that use a single provider.
 
-**Status:** planning (started 2026-12-05). No code yet.
+**Status:** Phase 1. The credit balancer shows usage and recommends an agent; it does not run tasks yet.
+
+## Use the balancer
+
+Needs Rust, `tmux`, and the agent CLIs signed in.
+
+```sh
+cargo install --path balancer
+balancer init                                  # create the config, then follow the Kiro step it prints
+balancer status                                # credits, reset times and scores
+balancer pick --role code                      # who should write it, and who reviews it
+balancer pick --role review --author kiro      # who should review Kiro's work
+```
 
 ## How it works
 
