@@ -1,23 +1,24 @@
-# Multi-agent coding with enforced review (on Arah Agent): plan
+# Multi-agent coding with enforced review (with Arah Agent): plan
 
-As of 2026-12-05.
+As of 2026-12-07.
 
 ## Recommendation in brief
 
-Use Arah Agent's swarm as the engine and build only a thin control plane around it. Arah Agent already runs authors in separate git worktrees and blocks any merge until a read-only Verifier approves, so the work is in planning, gates and GitHub wiring, not in orchestration.
+Build a small Rust **credit balancer** that gives each task to the agent with the most credits to spare, and keep every change behind review gates. Use Arah Agent's swarm only when one provider does all the work, because v0.5.2 cannot mix providers in one swarm.
 
-- **Enforce review in three places that agents cannot talk their way past:** Arah's swarm protocol (author cannot merge its own diff), deterministic checks run by the host (tests, lint, types, secret scan), and GitHub branch protection (required checks plus human approval on `main`).
-- **Make the reviewer a different model from the author.** For example, Codex or OpenCode authors and Claude reviews, so one model's blind spots are not approved by itself.
-- **Run it in WSL2 on Windows.** Arah Agent is a Rust tool whose daemon uses Unix sockets, so Linux (WSL2) is the safe home.
-- **Start small:** one author and one verifier on a single repo, then widen to a 4-worker swarm once the gates have caught real mistakes.
+- **Balance by pace, not by raw credits.** The balancer compares each agent's remaining credits with the time left until they reset, and keeps a reserve for reviews and fixes.
+- **Enforce review outside the prompt:** host-run checks (tests, lint, types, secret scan), an integrator that refuses unapproved diffs, and GitHub branch protection (required checks plus human approval on `main`).
+- **Make the reviewer a different agent and model family from the author,** so one model's blind spots are not approved by itself.
+- **Run it in WSL2 on Windows.** The agent CLIs are installed there, and Arah Agent's daemon uses Unix sockets.
+- **Start small:** show usage and recommend an agent first. Run one author and one reviewer next, then several authors once the gates have caught real mistakes.
 
-Arah Agent is young (v0.5.2, one maintainer), so keep the control plane loosely coupled: if Arah stalls, the gates and GitHub wiring still work with plain Claude Code workers.
+This suits projects that split into separate parts, such as a frontend, a backend and tests. A small change to a few connected files is cheaper with one agent.
 
 ## What Arah Agent gives us
 
-Arah itself is a PyTorch library for editing model weights; the part that matters here is [Arah Agent](https://github.com/Hazqeel09/arah-agent), its Rust agent harness. These are the features this plan builds on, as its README describes them.
+Arah itself is a PyTorch library for editing model weights; the part that matters here is [Arah Agent](https://github.com/Hazqeel09/arah-agent), its Rust agent harness. These are the relevant features, as its README describes them.
 
-| Feature | What it does | How we use it |
+| Feature | What it does | How it could help |
 | --- | --- | --- |
 | Swarm (`arah-agent swarm`) | Up to 6 Author workers, each in its own git worktree; a shared `board.jsonl` blackboard and a SQLite task DAG; exclusive file leases | Parallel coding on one task, without agents overwriting each other |
 | Author / Verifier split | Authors finish as `FinishedUnverified` with a host-computed receipt of their diff; only a read-only Verifier's approval lets it merge | First review gate, enforced by the host, not the prompt |
@@ -27,40 +28,100 @@ Arah itself is a PyTorch library for editing model weights; the part that matter
 | Web console (`arah-agent daemon`) | Encrypted local console with Swarm Board, diffs and one-click decision gates | Human review and merge screen |
 | Plugins and MCP | Custom JSON-RPC plugins in Python, TS or Rust; `setup-mcp claude` exposes the tools inside Claude Code | Add our own gates as tools without forking |
 
-Not a fit as-is: its Lean 4 proofs and Demotic science tools target ML research, so use the `arah-agent-bare` profile.
+Reading the v0.5.2 source (not yet running it) showed four limits for a mix of subscription CLIs:
+
+- **One provider per swarm.** A worker can override the model name, but not the provider, so Antigravity, Kiro and OpenCode cannot share a swarm.
+- **Edits are all or nothing.** Edit requests from subscription CLIs are rejected unless `ARAH_BYOS_ALLOW_WRITES=1`, which then approves every request, including the verifier's.
+- **Isolation looks incomplete.** These CLIs appear to start in the main checkout instead of the worker's worktree. Phase 0 checks this.
+- **The budget cap has nothing to count.** Token usage is recorded as zero for these CLIs, so `--budget-usd` does not limit them.
+
+Also not a fit: its Lean 4 proofs and Demotic science tools target ML research, so use the `arah-agent-bare` profile.
 
 Sources: [Arah page](https://kucinglabs.com/arah), [Arah Agent README](https://github.com/Hazqeel09/arah-agent), [ARCHITECTURE.md](https://github.com/Hazqeel09/arah-agent/blob/main/docs/ARCHITECTURE.md).
 
 ## Architecture
 
-The system is Arah Agent's swarm wrapped by a small control plane of our own: a planner in front, host-run gates and an integrator behind, and GitHub as the final lock.
+The credit balancer is the control plane: it picks the agents and starts them. The gates behind it decide what can merge.
 
 ```mermaid
 flowchart TD
     You["You: a feature request"] --> Planner["Planner: small tasks with tests"]
-    Planner --> DAG["Task DAG: a file lease per task"]
-    subgraph Swarm["Arah Agent swarm, running in WSL2"]
-        A1["Author 1 (own git worktree)"]
-        A2["Author 2 (own git worktree)"]
-        A3["Author 3 (own git worktree)"]
-        G1["Gate 1: host checks (tests, lint, type check, secret scan)"]
-        G2["Gate 2: verifier (different model, read-only)"]
-        A1 --> G1
-        A2 --> G1
-        A3 --> G1
-        G1 -- pass --> G2
-        G1 -- fail --> A1
-        G2 -- reject with findings --> A1
-    end
-    DAG --> A1
-    DAG --> A2
-    DAG --> A3
+    Planner --> Tasks["Task list: each task owns its files"]
+    Tasks --> Bal["Credit balancer (Rust): picks an author and a different reviewer"]
+    Usage["Usage readers: Claude, Antigravity, Kiro, OpenCode"] --> Bal
+    Bal --> Author["Author (own git worktree)"]
+    Author --> G1["Gate 1: host checks (tests, lint, type check, secret scan)"]
+    G1 -- fail --> Author
+    G1 -- pass --> G2["Gate 2: reviewer (different agent, read-only)"]
+    G2 -- reject with findings --> Author
     G2 -- approved --> G3["Gate 3: integrator script (merge, full suite, open PR)"]
     G3 -- PR opened --> G4["Gate 4: GitHub branch protection (green CI + human approval)"]
     G4 --> Main["main"]
+    Author -. credits used .-> Log["Usage log"]
+    G2 -. credits used .-> Log
+    Log -.-> Bal
 ```
 
-Authors work in parallel inside the swarm; anything that fails Gate 1 or is rejected at Gate 2 goes back to its author, and only Gate 4 can touch `main`.
+Several authors can run at once, each in its own worktree. Only Gate 4 can touch `main`.
+
+## Credit balancer
+
+The goal is to use each agent's credits evenly until that agent's own reset date, with some kept in reserve. It is not to have every agent run out together, because nobody would be left to review or fix the last task.
+
+### How it picks an agent
+
+1. **Filter.** Keep the agents that can do the role and are allowed to see the project's code.
+2. **Separate author and reviewer.** Pick both before the task starts, so there is always a reviewer with credits.
+3. **Keep a reserve.** Skip agents below 15% remaining, except for reviews and fixes.
+4. **Score by pace** and pick the highest. A tie goes to the agent used least recently.
+
+   `score = % credits left / % time left until reset`
+
+   Time left is never counted as less than 5%, so a reset that is minutes away does not distort the score.
+
+| Example agent | Credits left | Time left until reset | Score |
+| --- | --- | --- | --- |
+| A | 60% | 30% | **2.0 (picked)** |
+| B | 50% | 50% | 1.0 |
+| C | 20% | 60% | 0.33 |
+
+If no agent qualifies, the balancer stops and says when the next reset is.
+
+### Agents with more than one limit
+
+- **Limits that apply together** (such as session and weekly): use the lowest score, and apply the reserve to the lowest remaining percentage.
+- **Pools spent one after another** (such as bonus credits, then plan credits): score the pool being spent, and apply the reserve to the total.
+
+### Reading usage
+
+Tested on 2026-12-07:
+
+| Agent | Source | Output | Reliability |
+| --- | --- | --- | --- |
+| Antigravity | `agy --output-format json -p "/usage"` | JSON with remaining fraction and reset time | Good |
+| Claude Code | `claude -p "/usage" --output-format json` | Text inside JSON, with session and weekly limits | Fair: the text must be parsed |
+| Kiro | `/usage` on the interactive screen, read through `tmux` | Terminal screen | Fragile: `--no-interactive` sends `/usage` to the model as a prompt |
+| OpenCode | `opencode stats` | Usage so far, not what is left | Needs a limit set in the config |
+
+If a reading fails, the balancer uses the last saved value and shows a warning with its age. It never treats a failed reading as full credits.
+
+### Rust layout
+
+| Module | Job |
+| --- | --- |
+| `config` | Agents, roles, reserve, and any limits set by hand |
+| `usage` | One reader per agent, all returning the same structure |
+| `score` | Filters and scores agents; no I/O, so it is easy to unit test |
+| `runner` | Starts an agent in a worktree, with a timeout |
+| `log` | Records usage before and after each task |
+
+| Command | What it does |
+| --- | --- |
+| `balancer status` | Shows remaining credits, reset times and scores |
+| `balancer pick --role review --author kiro` | Recommends an agent and says why |
+| `balancer run` | Runs a task with the picked agents (built after `pick` proves sensible) |
+
+Usage logs stay on the local machine and are ignored by git. They hold no account details.
 
 ## How agents split the work
 
@@ -68,63 +129,71 @@ Split by role first and by file second: one planner, several authors that each o
 
 | Role | Count | Model (suggested) | Can write? | Job |
 | --- | --- | --- | --- | --- |
+| Balancer | 1 (Rust program, not an LLM) | none | Usage log only | Picks the author and reviewer for each task and starts them |
 | Planner | 1 | Claude (strong model) | Plan file only | Turns a request into small tasks, each with acceptance criteria, the files it may touch, and the tests that prove it |
-| Author | 2 to 4 | Codex, OpenCode or Claude Code | Its own worktree only | Implements one task, writes or updates its tests, then stops at `FinishedUnverified` |
-| Verifier | 1 per author diff | A different family from the author | No | Reviews the diff against the task's criteria; approves or sends back with findings |
+| Author | 1 to 4 | Picked by the balancer: Kiro, Antigravity, OpenCode or Claude Code | Its own worktree only | Implements one task, writes or updates its tests, then stops for review |
+| Reviewer | 1 per author diff | Picked by the balancer: a different family from the author | No | Reviews the diff against the task's criteria; approves or sends back with findings |
 | Integrator | 1 (host script, not an LLM) | none | Merges only | Lands approved diffs, runs the full suite, opens the PR |
 | Human | 1 | | Approves `main` | Final review and merge on GitHub |
 
 Rules for the planner's task list:
 
-1. **One task, one lease.** Each task names the files it owns; Arah's exclusive file leases stop two authors editing the same file.
-2. **Tests in the task, not after it.** Every task states the test that proves it, so the verifier checks against something concrete.
+1. **One task, one set of files.** Each task names the files it owns, and the runner does not start two tasks that share a file at the same time.
+2. **Tests in the task, not after it.** Every task states the test that proves it, so the reviewer checks against something concrete.
 3. **Small diffs.** Aim for under about 300 changed lines per task; bigger diffs get split, because review quality drops with size.
-4. **Dependencies in the DAG.** A task that needs another's output waits for that task's approval, not just its completion.
+4. **Shared base first.** One agent builds the folder structure and interfaces before the work is split, so the parts fit together.
+5. **Dependencies are explicit.** A task that needs another's output waits for that task's approval, not just its completion.
 
 ## How review is enforced
 
 A diff reaches `main` only after passing four gates in order, and none of them depends on an agent choosing to follow instructions.
 
-1. **Gate 1, deterministic checks (host).** In the author's worktree, the host runs tests, linter, type check and a secret scan. A failure goes straight back to the author; the verifier never sees a red diff.
-2. **Gate 2, independent AI review (Arah Verifier).** A read-only verifier from a different model family reviews the diff against the task's criteria. Arah will not merge a `FinishedUnverified` diff without this approval, and the protocol guard stops authors from bypassing it.
+1. **Gate 1, deterministic checks (host).** In the author's worktree, the host runs tests, linter, type check and a secret scan. A failure goes straight back to the author; the reviewer never sees a red diff.
+2. **Gate 2, independent AI review.** A read-only reviewer from a different model family reviews the diff against the task's criteria. The approval is tied to a hash of the diff, so any later edit needs a new review, and the integrator refuses a diff without one.
 3. **Gate 3, integration (host).** Approved diffs land on a feature branch; the full suite runs on the combined result. A conflict or failure becomes a new task for the author.
 4. **Gate 4, human approval (GitHub).** The integrator opens a PR. Branch protection on `main` requires green CI and a human approving review, and the agents' token has no admin rights, so it cannot merge or bypass protection.
 
 Three rules keep the gates honest:
 
-- **Verifier findings are structured.** Each finding has a severity, a file and line, and a reason; any blocking finding means rejection, so a lenient summary cannot slip a bug through.
+- **Reviewer findings are structured.** Each finding has a severity, a file and line, and a reason; any blocking finding means rejection, so a lenient summary cannot slip a bug through.
 - **Retry cap.** After 3 rejections the task stops and is flagged to the human, instead of looping and spending budget.
-- **Audit trail.** Arah's receipts and the board log record who wrote, who approved and why; the PR description links them.
+- **Audit trail.** The run log records who wrote, who approved and why; the PR description summarises it.
 
 ## Phased plan
 
-Five phases, each ending in a check you can see before the next one starts. Pilot on a low-risk repo you know well.
+Six phases, each ending in a check you can see before the next one starts. Pilot on a low-risk side project.
 
 | Phase | What gets built | Done when |
 | --- | --- | --- |
-| 0. Spike | WSL2 Ubuntu; install Arah Agent (`arah-agent-bare`); connect one model; run `arah-agent swarm` with 1 worker on a toy repo | A swarm run finishes, and a deliberately broken diff is refused by the verifier |
-| 1. One author, one reviewer | Planner prompt and task format; Gate 1 checks script; cross-model verifier (e.g. Codex authors, Claude reviews) | 5 real tasks done end to end, and the gates caught at least one real mistake |
-| 2. Swarm | 3 to 4 authors with file leases; DAG dependencies; retry cap; `--budget-usd` per run | A multi-file feature lands from parallel authors with no lost edits and cost under the budget |
-| 3. GitHub gate | Integrator opens PRs; branch protection with required checks and human review; agent token without admin | An agent-made PR cannot merge without human approval, verified by trying |
-| 4. Daily use | Arah web console as the review screen; run log and metrics (pass rate, rejections, cost per task) | Two weeks on real work with a trusted rejection rate |
+| 0. Spike | Usage readers tried by hand (done 2026-12-07); optionally, Arah Agent with 1 worker on a toy repo, to confirm the limits above | Each agent's usage source is known |
+| 1. Balancer, advice only | Rust `balancer status` and `balancer pick`; unit tests for scoring | It shows usage for every configured agent and its picks look sensible for a week |
+| 2. One author, one reviewer | `balancer run`; planner prompt and task format; Gate 1 checks script; retry cap | 5 real tasks done end to end, a deliberately broken diff is refused, and credit use is logged |
+| 3. Parallel authors | 2 to 4 authors in worktrees; file ownership and dependencies | A multi-file feature lands from parallel authors with no lost edits |
+| 4. GitHub gate | Integrator opens PRs; branch protection with required checks and human review; agent token without admin | An agent-made PR cannot merge without human approval, verified by trying |
+| 5. Daily use | Run log and metrics (pass rate, rejections, credits per task) | Two weeks on real work with a trusted rejection rate and no agent running out early |
 
-This repository holds the control plane: planner prompts, the gate scripts, the integrator script and config. Nothing in it should require forking Arah Agent.
+This repository holds the control plane: the balancer, planner prompts, gate scripts, integrator script and config. Nothing in it should require forking Arah Agent.
 
 ## Risks and open decisions
 
-The biggest risk is depending on a young, single-maintainer tool; the plan limits that by keeping our gates outside Arah.
+The biggest risk is reading usage from CLIs that can change without notice; the plan limits that with saved values, visible warnings and separate readers.
 
 | Risk | Mitigation |
 | --- | --- |
-| Arah Agent is v0.5.2 with one maintainer; APIs may change | Pin a release; keep gates and integrator as our own scripts; fallback is plain Claude Code workers plus the same gates |
+| A CLI update breaks a usage reader | One reader per agent with tests on saved sample output; fall back to the last saved value with a warning |
+| A task's cost is unknown until it ends | Log usage per task to improve estimates; keep the 15% reserve |
+| Free or personal plans may keep or train on submitted code | Use side projects only; no employer code, secrets or personal data; check each provider's terms and list allowed agents per project in the config |
+| Splitting small tasks costs more than it saves | Use one agent for small or tightly connected changes |
+| Arah Agent is v0.5.2 with one maintainer; APIs may change | Keep it optional; pin a release; the balancer, gates and integrator do not depend on it |
 | Windows: daemon and supervisor use Unix sockets | Run everything in WSL2 and keep repos on the WSL filesystem |
-| Claude Pro/Max sign-in is restricted in third-party harnesses (per the README) | Use an API key for Claude inside Arah, or use `arah-agent setup-mcp claude` to call Arah from native Claude Code |
-| Reviewer rubber-stamps (same blind spots as author) | Different model family for verifier; structured findings; Gate 1 runs regardless |
+| Claude Pro/Max sign-in is restricted in third-party harnesses (per the README) | The balancer calls the native Claude Code CLI; for Arah, use an API key or `arah-agent setup-mcp claude` |
+| Reviewer rubber-stamps (same blind spots as author) | Different model family for reviewer; structured findings; Gate 1 runs regardless |
 | Agents run with the user's permissions | Run in WSL2 or a container; no production credentials in the environment; agent GitHub token scoped to the repo, no admin |
-| Runaway cost | `--budget-usd` per swarm; retry cap of 3; small tasks |
+| Runaway cost | Credit reserve; timeout per run; retry cap of 3; small tasks |
 
 Open decisions:
 
 - [ ] Which repo to pilot on
-- [ ] Which subscriptions or API keys to connect (author family and reviewer family)
+- [ ] Which agents may author, and which may review
+- [ ] OpenCode's credit limit, since it does not report one
 - [ ] Final project name
