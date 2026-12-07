@@ -12,7 +12,7 @@ name = "clippy"
 dir = "balancer"
 command = ["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"]
 
-# tests/sandbox.rs starts sandboxes of its own, which is not possible inside one.
+# tests/sandbox.rs and tests/run.rs start sandboxes of their own, which is not possible inside one.
 [[checks]]
 name = "tests"
 dir = "balancer"

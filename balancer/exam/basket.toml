@@ -1,0 +1,22 @@
+goal = "Add `add_item`, which adds an item to a basket and returns the basket. Without a basket, it starts a new, empty one."
+file = "basket.py"
+bug = [8, 10]
+before = '''
+def remove_item(item, basket):
+    """Returns the basket without the item."""
+    if item in basket:
+        basket.remove(item)
+    return basket
+'''
+after = '''
+def remove_item(item, basket):
+    """Returns the basket without the item."""
+    if item in basket:
+        basket.remove(item)
+    return basket
+
+
+def add_item(item, basket=[]):
+    basket.append(item)
+    return basket
+'''

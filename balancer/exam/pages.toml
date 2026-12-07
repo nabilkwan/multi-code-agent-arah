@@ -1,0 +1,19 @@
+goal = "Add `page_count(items, size)`: how many pages are needed to show all items. No items means 0 pages. `size` is always at least 1."
+file = "paging.py"
+bug = [6, 9]
+before = '''
+def page(items, number, size):
+    start = (number - 1) * size
+    return items[start:start + size]
+'''
+after = '''
+def page(items, number, size):
+    start = (number - 1) * size
+    return items[start:start + size]
+
+
+def page_count(items, size):
+    if not items:
+        return 0
+    return len(items) // size + 1
+'''

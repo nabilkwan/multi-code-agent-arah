@@ -1,0 +1,22 @@
+goal = "Add `saveAll`, which saves every file and returns how many were saved. It must only finish once all files are saved, and fail if any save fails."
+file = "uploads.js"
+bug = [5, 12]
+before = '''
+export async function save(store, file) {
+  await store.put(file.name, file.data);
+}
+'''
+after = '''
+export async function save(store, file) {
+  await store.put(file.name, file.data);
+}
+
+export async function saveAll(store, files) {
+  let saved = 0;
+  files.forEach(async (file) => {
+    await save(store, file);
+    saved += 1;
+  });
+  return saved;
+}
+'''

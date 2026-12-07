@@ -93,6 +93,27 @@ impl Workspace {
         Ok(workspace)
     }
 
+    /// The commit the work starts from.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// The change as a patch, byte for byte.
+    pub fn patch(&self, changes: &Changes) -> Result<Vec<u8>> {
+        run_bytes(self.command().args([
+            "diff",
+            "--binary",
+            "--full-index",
+            "--no-color",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            &self.base,
+            &changes.id,
+            "--",
+        ]))
+    }
+
     pub fn tree(&self) -> &Path {
         &self.tree
     }
@@ -197,6 +218,23 @@ impl Workspace {
         }
         Ok(())
     }
+}
+
+/// Makes a repository of a folder's files.
+pub fn commit_all(dir: &Path) -> Result<()> {
+    run(git().args(["init", "-q", "--template="]).arg(dir))?;
+    run(git().arg("-C").arg(dir).args(["add", "-A"]))?;
+    run(git()
+        .args([
+            "-c",
+            "user.name=balancer",
+            "-c",
+            "user.email=balancer@localhost",
+        ])
+        .arg("-C")
+        .arg(dir)
+        .args(["commit", "-qm", "start"]))?;
+    Ok(())
 }
 
 /// Git without the user's or the project's settings, so nothing they name can run.

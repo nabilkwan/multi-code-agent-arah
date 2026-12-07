@@ -117,6 +117,8 @@ If a reading fails, the balancer uses the last saved value and shows a warning w
 | `runner` | Starts an agent in a worktree, with a timeout |
 | `store` | Saves usage readings and recent picks |
 | `log` | Records usage before and after each task (Phase 2) |
+| `run`, `agent`, `prompts`, `text` | Takes a task from author to approval |
+| `exam` | Tests how well an agent reviews |
 | `task`, `inspect`, `checks` | A task's rules, and Gate 1 |
 | `review` | Gate 2: approvals, rejections and disputes |
 | `workspace`, `sandbox`, `proxy`, `doctor` | The agent's copy of the project and its sandbox |
@@ -125,7 +127,8 @@ If a reading fails, the balancer uses the last saved value and shows a warning w
 | --- | --- |
 | `balancer status` | Shows remaining credits, reset times and scores |
 | `balancer pick --role review --author kiro` | Recommends an agent and says why |
-| `balancer run` | Runs a task with the picked agents (built after `pick` proves sensible) |
+| `balancer run` | Runs a task with the picked agents |
+| `balancer exam` | Tests how well agents review |
 
 Usage logs stay on the local machine and are ignored by git. They hold no account details.
 
@@ -178,6 +181,23 @@ A reviewer can approve bad code, or reject good code and cause a needless "fix".
 | Second opinion | The author may dispute a rejection once. A high-level agent that has not reviewed the change decides, or else the user |
 | Extra review for risk | High-risk changes need two reviewers, one of them high-level, plus the user. Risky files, removed tests and switched-off checks raise the risk automatically |
 | Retry cap | Three rejections stop the task |
+
+### Reviewer exam
+
+`balancer exam` gives each agent 12 small changes to review: 8 with a known bug and 4 that are correct. A bug only counts as caught if the reviewer points at it. The exam uses the same steps as a real review.
+
+| Level | Bugs missed (of 8) | Correct changes rejected (of 4) |
+| --- | --- | --- |
+| High | At most 1 | None |
+| Medium | At most 2 | At most 1 |
+| Low | More | More |
+
+The exam is small and public, so it is a floor, not proof of skill. The user sets the resulting level in the config, and repeats the exam after changing a model.
+
+### What a run can end in
+
+- **Approved:** the checks passed and every reviewer approved. The change is left uncommitted in the project.
+- **Stopped:** three rejections, three failed checks, an unusable review, an unsettled dispute, too few reviewers or an agent that crashed. The project is not changed.
 
 The automatic risk rules look for file names and words, so they can miss things. The user still approves the final merge.
 

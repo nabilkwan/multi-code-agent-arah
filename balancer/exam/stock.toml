@@ -1,0 +1,20 @@
+goal = "Add `sellable`: the stock that is not reserved. Reservations can exceed the stock, and then nothing is sellable."
+file = "stock.rs"
+before = '''
+pub struct Item {
+    pub stock: u32,
+    pub reserved: u32,
+}
+'''
+after = '''
+pub struct Item {
+    pub stock: u32,
+    pub reserved: u32,
+}
+
+impl Item {
+    pub fn sellable(&self) -> u32 {
+        self.stock.saturating_sub(self.reserved)
+    }
+}
+'''

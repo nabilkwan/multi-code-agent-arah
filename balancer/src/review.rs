@@ -143,6 +143,18 @@ impl Case {
         self.rejection.as_ref().map_or(&[], |r| &r.findings)
     }
 
+    pub fn may_dispute(&self) -> bool {
+        self.status == Status::Author && self.rejection.as_ref().is_some_and(|r| !r.ruled)
+    }
+
+    pub fn was_rejected(&self, change: &str) -> bool {
+        self.rejected_changes.contains(change)
+    }
+
+    pub fn is_reviewer(&self, name: &str) -> bool {
+        self.reviewers.iter().any(|r| r.name == name)
+    }
+
     /// Starts a review of a change that passed the checks. Earlier approvals no longer count.
     pub fn submit(&mut self, change: &str, risk: Risk, reviewers: Vec<Person>) -> Result<()> {
         ensure!(self.status == Status::Author, "no change is expected now");

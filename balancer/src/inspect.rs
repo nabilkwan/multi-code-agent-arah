@@ -20,6 +20,12 @@ const TESTS: &[&str] = &[
 
 /// Files that can switch checks off or change how they run, even when new.
 const SETTINGS: &[&str] = &[
+    "**/.vscode/**",
+    "**/.idea/**",
+    "**/.envrc",
+    "**/.kiro/**",
+    "**/.claude/**",
+    "**/.mcp.json",
     "**/.gitignore",
     "**/.gitattributes",
     "**/.gitmodules",
@@ -115,6 +121,19 @@ pub struct Report {
     /// The change is treated as high risk and shown to the user.
     pub concerns: BTreeSet<String>,
     pub risk: Risk,
+}
+
+/// The risk to plan for, judged by the files a task may change.
+pub fn expected_risk(task: &Task, project: &Project) -> Result<Risk> {
+    let high_risk = globs(&project.high_risk)?;
+    let risky = task.files.iter().chain(&task.unlock).any(|pattern| {
+        let lower = pattern.to_lowercase();
+        high_risk.is_match(pattern) || RISKY_PATHS.iter().any(|word| lower.contains(word))
+    });
+    if risky || !task.unlock.is_empty() {
+        return Ok(Risk::High);
+    }
+    Ok(task.risk)
 }
 
 /// Checks a change against its task without running anything.

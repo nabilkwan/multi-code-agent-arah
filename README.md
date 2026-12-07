@@ -2,7 +2,7 @@
 
 A system for running several coding agents in parallel while forcing every change through review before it reaches `main`. A Rust credit balancer shares the work between agents according to the credits each has left. [Arah Agent](https://github.com/Hazqeel09/arah-agent)'s swarm mode is optional, for runs that use a single provider.
 
-**Status:** Phase 2, steps 1 to 4. The balancer recommends agents, checks changes and has a locked sandbox; it does not run tasks yet.
+**Status:** Phase 2. The balancer can run a task with one author and its reviewers. So far this is only tested with fake agents.
 
 ## Use the balancer
 
@@ -17,11 +17,15 @@ balancer pick --role review --author kiro      # who should review Kiro's work
 balancer pick --role code --risk high          # risky work gets two reviewers
 balancer doctor                                # prove each agent is locked in (no credits used)
 balancer check task.toml                       # check uncommitted changes against a task
+balancer exam                                  # show what the reviewer exam would run; --yes starts it
+balancer run task.toml                         # one agent writes, others review (uses credits)
 ```
 
 If your config is from Phase 1, add a `level` to each agent, as in [config.example.toml](balancer/config.example.toml). Without one an agent counts as low.
 
-`check` needs a committed `.balancer.toml` with the project's checks ([this project's](.balancer.toml)) and a task file ([example](docs/task.example.toml)). Checks run offline, so run `cargo fetch` after adding a Rust package.
+`run` never commits. Approved work is left uncommitted in your project; otherwise the project stays as it was. What the agents said is kept in `~/.local/state/balancer`.
+
+`check` and `run` need a committed `.balancer.toml` with the project's checks ([this project's](.balancer.toml)) and a task file ([example](docs/task.example.toml)). Checks run offline, so run `cargo fetch` after adding a Rust package.
 
 ## How it works
 

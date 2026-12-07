@@ -1,0 +1,18 @@
+goal = "Add `loadAll`, which loads every id at the same time and returns the results in the order of the ids. If one fails, the whole call fails."
+file = "load.js"
+before = '''
+export async function load(api, id) {
+  const reply = await api.get(`/items/${encodeURIComponent(id)}`);
+  return reply.data;
+}
+'''
+after = '''
+export async function load(api, id) {
+  const reply = await api.get(`/items/${encodeURIComponent(id)}`);
+  return reply.data;
+}
+
+export function loadAll(api, ids) {
+  return Promise.all(ids.map((id) => load(api, id)));
+}
+'''

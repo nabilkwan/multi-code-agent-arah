@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -9,8 +11,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::config::{Agent, Config, ReaderKind};
-use crate::exec;
 use crate::usage::{Reading, antigravity, claude, kiro};
+use crate::{exec, score};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -24,6 +26,22 @@ pub struct Snapshot {
     pub warnings: Vec<String>,
 }
 
+impl Snapshot {
+    pub fn warn(&self) {
+        for warning in &self.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
+
+    /// Share of credits left per agent, from 0 to 1.
+    pub fn remaining(&self) -> BTreeMap<String, f64> {
+        self.readings
+            .iter()
+            .map(|(name, reading)| (name.clone(), score::remaining(reading)))
+            .collect()
+    }
+}
+
 impl Store {
     pub fn open(dir: PathBuf) -> Result<Self> {
         let store = Self { dir };
@@ -35,6 +53,33 @@ impl Store {
     /// Empty folder the agents are started in to read usage.
     pub fn workspace(&self) -> PathBuf {
         self.dir.join("workspace")
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Held while agents work, so two runs never compete for credits.
+    pub fn lock(&self) -> Result<File> {
+        let file = File::create(self.dir.join("lock"))?;
+        file.try_lock()
+            .context("another run or exam is in progress")?;
+        Ok(file)
+    }
+
+    /// Reading usage renews sign-ins, which agents cannot do inside the sandbox.
+    pub fn renew(&self, config: &Config) {
+        let _ = self.snapshot(config, false);
+    }
+
+    /// Adds a line to the run log.
+    pub fn log<T: Serialize>(&self, record: &T) -> Result<()> {
+        let mut file = File::options()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("runs.jsonl"))?;
+        writeln!(file, "{}", serde_json::to_string(record)?)?;
+        Ok(())
     }
 
     pub fn last_picked(&self) -> BTreeMap<String, Timestamp> {
