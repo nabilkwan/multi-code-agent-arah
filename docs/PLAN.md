@@ -90,7 +90,9 @@ If no agent qualifies, the balancer stops and says when the next reset is.
 ### Agents with more than one limit
 
 - **Limits that apply together** (such as session and weekly): use the lowest score, and apply the reserve to the lowest remaining percentage.
-- **Pools spent one after another** (such as bonus credits, then plan credits): score the pool being spent, and apply the reserve to the total.
+- **Pools spent one after another** (such as bonus credits, then plan credits): score the pool most at risk of expiring unused, and apply the reserve to the total.
+
+An agent's score is multiplied by its `weight` in the config (1 by default), so an agent with a larger allowance can take more of the work.
 
 ### Reading usage
 
@@ -113,7 +115,8 @@ If a reading fails, the balancer uses the last saved value and shows a warning w
 | `usage` | One reader per agent, all returning the same structure |
 | `score` | Filters and scores agents; no I/O, so it is easy to unit test |
 | `runner` | Starts an agent in a worktree, with a timeout |
-| `log` | Records usage before and after each task |
+| `store` | Saves usage readings and recent picks |
+| `log` | Records usage before and after each task (Phase 2) |
 
 | Command | What it does |
 | --- | --- |
@@ -167,7 +170,7 @@ Six phases, each ending in a check you can see before the next one starts. Pilot
 | --- | --- | --- |
 | 0. Spike | Usage readers tried by hand (done 2026-12-07); optionally, Arah Agent with 1 worker on a toy repo, to confirm the limits above | Each agent's usage source is known |
 | 1. Balancer, advice only | Rust `balancer status` and `balancer pick`; unit tests for scoring | It shows usage for every configured agent and its picks look sensible for a week |
-| 2. One author, one reviewer | `balancer run`; planner prompt and task format; Gate 1 checks script; retry cap | 5 real tasks done end to end, a deliberately broken diff is refused, and credit use is logged |
+| 2. One author, one reviewer | `balancer run`; Kiro custom agents for specific jobs, such as a read-only reviewer and a tester; planner prompt and task format; Gate 1 checks script; retry cap | 5 real tasks done end to end, a deliberately broken diff is refused, and credit use is logged |
 | 3. Parallel authors | 2 to 4 authors in worktrees; file ownership and dependencies | A multi-file feature lands from parallel authors with no lost edits |
 | 4. GitHub gate | Integrator opens PRs; branch protection with required checks and human review; agent token without admin | An agent-made PR cannot merge without human approval, verified by trying |
 | 5. Daily use | Run log and metrics (pass rate, rejections, credits per task) | Two weeks on real work with a trusted rejection rate and no agent running out early |

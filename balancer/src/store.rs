@@ -1,0 +1,153 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use jiff::{SignedDuration, Timestamp};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::config::{Agent, Config, ReaderKind};
+use crate::exec;
+use crate::usage::{Reading, antigravity, claude, kiro};
+
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+pub struct Store {
+    dir: PathBuf,
+}
+
+#[derive(Default)]
+pub struct Snapshot {
+    pub readings: BTreeMap<String, Reading>,
+    pub warnings: Vec<String>,
+}
+
+impl Store {
+    pub fn open(dir: PathBuf) -> Result<Self> {
+        let store = Self { dir };
+        std::fs::create_dir_all(store.workspace())
+            .with_context(|| format!("cannot create {}", store.workspace().display()))?;
+        Ok(store)
+    }
+
+    /// Empty folder the agents are started in to read usage.
+    pub fn workspace(&self) -> PathBuf {
+        self.dir.join("workspace")
+    }
+
+    pub fn last_picked(&self) -> BTreeMap<String, Timestamp> {
+        load(&self.dir.join("picks.json")).unwrap_or_default()
+    }
+
+    pub fn record_picks(&self, names: &[&str]) -> Result<()> {
+        let mut picks = self.last_picked();
+        for name in names {
+            picks.insert((*name).to_string(), Timestamp::now());
+        }
+        save(&self.dir.join("picks.json"), &picks)
+    }
+
+    pub fn snapshot(&self, config: &Config, refresh: bool) -> Result<Snapshot> {
+        let path = self.dir.join("usage.json");
+        let mut warnings = Vec::new();
+        let mut saved: BTreeMap<String, Reading> = match load(&path) {
+            Ok(saved) => saved,
+            Err(_) if !path.exists() => BTreeMap::new(),
+            Err(e) => {
+                warnings.push(format!("saved usage ignored: {e:#}"));
+                BTreeMap::new()
+            }
+        };
+        let cache = SignedDuration::from_mins(config.cache_minutes.into());
+        let stale = SignedDuration::from_hours(config.stale_hours.into());
+        let now = Timestamp::now();
+
+        let workspace = self.workspace();
+        let fresh: Vec<_> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = config
+                .agents
+                .iter()
+                .filter(|(name, agent)| {
+                    let cached = saved.get(*name).is_some_and(|r| r.is_usable(now, cache));
+                    agent.enabled && (refresh || !cached)
+                })
+                .map(|(name, agent)| (name, scope.spawn(|| read(name, agent, &workspace))))
+                .collect();
+            jobs.into_iter()
+                .map(|(name, job)| {
+                    let result = job
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("the reader crashed")));
+                    (name.clone(), result)
+                })
+                .collect()
+        });
+
+        let now = Timestamp::now();
+        let mut readings = BTreeMap::new();
+        for (name, result) in fresh {
+            match result {
+                Ok(reading) => {
+                    saved.insert(name, reading);
+                }
+                Err(e) => match saved.get(&name) {
+                    Some(old) if old.is_usable(now, stale) => {
+                        let minutes = now.duration_since(old.taken_at).as_mins();
+                        warnings.push(format!(
+                            "{name}: {e:#}. Using the reading from {minutes} min ago"
+                        ));
+                    }
+                    _ => {
+                        warnings.push(format!("{name}: {e:#}"));
+                        saved.remove(&name);
+                    }
+                },
+            }
+        }
+        for (name, reading) in &saved {
+            if config.agents.get(name).is_some_and(|a| a.enabled) {
+                readings.insert(name.clone(), reading.clone());
+            }
+        }
+        if let Err(e) = save(&path, &saved) {
+            warnings.push(format!("usage not saved: {e:#}"));
+        }
+        Ok(Snapshot { readings, warnings })
+    }
+}
+
+fn read(name: &str, agent: &Agent, workspace: &Path) -> Result<Reading> {
+    let binary = agent.binary.as_deref().unwrap_or(name);
+    let output = |args: &[&str]| {
+        let mut command = Command::new(binary);
+        command.args(args).current_dir(workspace);
+        exec::run(command, TIMEOUT)
+    };
+    let text = match agent.reader {
+        ReaderKind::Antigravity => output(antigravity::ARGS)?,
+        ReaderKind::Claude => output(claude::ARGS)?,
+        ReaderKind::Kiro => kiro::read_screen(binary, workspace, TIMEOUT)?,
+    };
+    let taken_at = Timestamp::now();
+    let limits = match agent.reader {
+        ReaderKind::Antigravity => antigravity::parse(&text)?,
+        ReaderKind::Claude => claude::parse(&text, taken_at)?,
+        ReaderKind::Kiro => kiro::parse(&text, agent.bonus_start, taken_at)?,
+    };
+    Ok(Reading { taken_at, limits })
+}
+
+fn load<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let text = std::fs::read_to_string(path)?;
+    serde_json::from_str(&text).with_context(|| format!("cannot read {}", path.display()))
+}
+
+/// Writes through a temporary file, so a crash never leaves half a file.
+fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&temp, serde_json::to_string_pretty(value)?)?;
+    std::fs::rename(&temp, path)?;
+    Ok(())
+}

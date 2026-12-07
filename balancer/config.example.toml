@@ -1,0 +1,32 @@
+# Credit balancer settings. `balancer init` copies this file to ~/.config/balancer/config.toml.
+
+reserve_percent = 15   # below this, an agent only gets reviews and fixes
+cache_minutes = 5      # how long a usage reading is reused
+stale_hours = 24       # how old a saved reading may be when a new one fails
+
+# Per agent:
+#   reader  how usage is read: "claude", "antigravity" or "kiro"
+#   family  model family, used to find an independent reviewer (leave out if unknown)
+#   model   model to suggest for the agent
+#   roles   any of "plan", "code", "review", "test", "fix"
+#   weight  multiplies the score; above 1 gives a larger agent more of the work
+
+[agents.claude]
+reader = "claude"
+family = "anthropic"
+roles = ["plan", "code", "review", "test", "fix"]
+
+[agents.antigravity]
+reader = "antigravity"
+binary = "agy"
+family = "google"
+roles = ["plan", "code", "review", "test", "fix"]
+
+[agents.kiro]
+reader = "kiro"
+binary = "kiro-cli"
+family = "amazon"
+model = "amazon-ergo"
+roles = ["plan", "code", "review", "test", "fix"]
+weight = 1.5
+# bonus_start = "2026-11-20"   # when the bonus credits began; assumed 30 days before expiry if left out
