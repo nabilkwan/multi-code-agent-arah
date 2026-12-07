@@ -1,0 +1,9 @@
+title = "Show the version in the status"
+goal = "`balancer status` starts with the program's version."
+criteria = [
+    "The first line shows the version from Cargo.toml",
+    "A test covers it",
+]
+files = ["balancer/src/main.rs", "balancer/tests/*.rs"]
+# unlock = ["balancer/tests/cli.rs"]   # existing tests are protected unless listed here
+risk = "normal"                        # "low", "normal" or "high"; risky files always raise it

@@ -137,7 +137,7 @@ fn config(agents: &str) -> String {
 
 fn agent_block(name: &str, reader: &str, binary: &Path, family: &str, roles: &str) -> String {
     format!(
-        "[agents.{name}]\nreader = \"{reader}\"\nbinary = \"{}\"\nfamily = \"{family}\"\nroles = [{roles}]\n",
+        "[agents.{name}]\nreader = \"{reader}\"\nbinary = \"{}\"\nfamily = \"{family}\"\nlevel = \"high\"\nroles = [{roles}]\n",
         binary.display()
     )
 }

@@ -117,6 +117,9 @@ If a reading fails, the balancer uses the last saved value and shows a warning w
 | `runner` | Starts an agent in a worktree, with a timeout |
 | `store` | Saves usage readings and recent picks |
 | `log` | Records usage before and after each task (Phase 2) |
+| `task`, `inspect`, `checks` | A task's rules, and Gate 1 |
+| `review` | Gate 2: approvals, rejections and disputes |
+| `workspace`, `sandbox`, `proxy`, `doctor` | The agent's copy of the project and its sandbox |
 
 | Command | What it does |
 | --- | --- |
@@ -162,6 +165,32 @@ Three rules keep the gates honest:
 - **Retry cap.** After 3 rejections the task stops and is flagged to the human, instead of looping and spending budget.
 - **Audit trail.** The run log records who wrote, who approved and why; the PR description summarises it.
 
+## Safeguards against a weak reviewer
+
+A reviewer can approve bad code, or reject good code and cause a needless "fix". So one AI's opinion never decides alone.
+
+| Safeguard | How it works |
+| --- | --- |
+| Skill before credits | Each agent has a skill level (low, medium, high). Reviews and normal tasks need medium; credits only choose between agents that qualify |
+| Checks that are not AI | The project's checks must pass. Their rules come from the last commit, and existing tests and build settings are protected unless the user unlocks them |
+| Reviewers cannot edit | Their copy of the project is read-only |
+| Rejections need proof | A changed file and line, what to do, what should happen and what happens instead |
+| Second opinion | The author may dispute a rejection once. A high-level agent that has not reviewed the change decides, or else the user |
+| Extra review for risk | High-risk changes need two reviewers, one of them high-level, plus the user. Risky files, removed tests and switched-off checks raise the risk automatically |
+| Retry cap | Three rejections stop the task |
+
+The automatic risk rules look for file names and words, so they can miss things. The user still approves the final merge.
+
+## The sandbox
+
+Kiro's and Antigravity's own sandboxes cover only the shell commands they run, and can fall back to running without protection. So the whole agent runs inside one of ours, built on bubblewrap:
+
+- **Files:** it sees the system, a copy of the project without git data, and its own sign-in file, read-only. The rest of the home folder is hidden.
+- **Network:** it reaches only its own AI service, through a proxy with a fixed list of hosts. Local services are out of reach, and project checks get no network.
+- **Windows:** WSL's channel to Windows (vsock) ignores network isolation, so a seccomp filter blocks it.
+
+`balancer doctor` proves this for each agent. Known limits: an agent can read its own sign-in, its conversation goes to its AI provider, and memory and disk use are not fully capped.
+
 ## Phased plan
 
 Six phases, each ending in a check you can see before the next one starts. Pilot on a low-risk side project.
@@ -170,7 +199,7 @@ Six phases, each ending in a check you can see before the next one starts. Pilot
 | --- | --- | --- |
 | 0. Spike | Usage readers tried by hand (done 2026-12-07); optionally, Arah Agent with 1 worker on a toy repo, to confirm the limits above | Each agent's usage source is known |
 | 1. Balancer, advice only | Rust `balancer status` and `balancer pick`; unit tests for scoring | It shows usage for every configured agent and its picks look sensible for a week |
-| 2. One author, one reviewer | `balancer run`; Kiro custom agents for specific jobs, such as a read-only reviewer and a tester; planner prompt and task format; Gate 1 checks script; retry cap | 5 real tasks done end to end, a deliberately broken diff is refused, and credit use is logged |
+| 2. One author, one reviewer | `balancer run`; Kiro custom agents for specific jobs, such as a read-only reviewer and a tester; planner prompt and task format; Gate 1 checks script; retry cap; the safeguards and sandbox above (built first); an exam that sets each agent's skill level | 5 real tasks done end to end, a deliberately broken diff is refused, and credit use is logged |
 | 3. Parallel authors | 2 to 4 authors in worktrees; file ownership and dependencies | A multi-file feature lands from parallel authors with no lost edits |
 | 4. GitHub gate | Integrator opens PRs; branch protection with required checks and human review; agent token without admin | An agent-made PR cannot merge without human approval, verified by trying |
 | 5. Daily use | Run log and metrics (pass rate, rejections, credits per task) | Two weeks on real work with a trusted rejection rate and no agent running out early |
