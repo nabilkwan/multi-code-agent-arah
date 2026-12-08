@@ -11,7 +11,7 @@ agent_minutes = 20     # how long an agent may work on one step
 #   model   model to suggest for the agent
 #   roles   any of "plan", "code", "review", "test", "fix"
 #   level   skill: "low" (default), "medium" or "high". Reviews and normal tasks need medium,
-#           and a high-risk task also needs a reviewer with high
+#           and a high-risk task also needs a reviewer or author with high
 #   weight  multiplies the score; above 1 gives a larger agent more of the work
 
 [agents.claude]

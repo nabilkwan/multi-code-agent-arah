@@ -2,7 +2,7 @@
 
 A system for running several coding agents in parallel while forcing every change through review before it reaches `main`. A Rust credit balancer shares the work between agents according to the credits each has left. [Arah Agent](https://github.com/Hazqeel09/arah-agent)'s swarm mode is optional, for runs that use a single provider.
 
-**Status:** Phase 2. The balancer can run a task with one author and its reviewers. So far this is only tested with fake agents.
+**Status:** Phase 3. The balancer can run one task, or several at the same time. Both are tested with real agents.
 
 ## Use the balancer
 
@@ -19,13 +19,16 @@ balancer doctor                                # prove each agent is locked in (
 balancer check task.toml                       # check uncommitted changes against a task
 balancer exam                                  # show what the reviewer exam would run; --yes starts it
 balancer run task.toml                         # one agent writes, others review (uses credits)
+balancer parallel plan.toml                    # several agents write at once (uses credits)
 ```
 
 If your config is from Phase 1, add a `level` to each agent, as in [config.example.toml](balancer/config.example.toml). Without one an agent counts as low.
 
-`run` never commits. Approved work is left uncommitted in your project; otherwise the project stays as it was. What the agents said is kept in `~/.local/state/balancer`.
+`run` and `parallel` never commit. Approved work is left uncommitted in your project; everything else stays out of it. What the agents said is kept in `~/.local/state/balancer`.
 
-`check` and `run` need a committed `.balancer.toml` with the project's checks ([this project's](.balancer.toml)) and a task file ([example](docs/task.example.toml)). Checks run offline, so run `cargo fetch` after adding a Rust package.
+`parallel` takes a plan with several tasks ([example](docs/plan.example.toml)). Tasks that might share a file take turns, and a task waits until the ones it `needs` are approved. Approved work is combined one task at a time and checked again. If a task stops, finished work is kept and the tasks that need it are skipped. `--authors` sets how many tasks run at once (1 to 4, normally 2).
+
+`check`, `run` and `parallel` need a committed `.balancer.toml` with the project's checks ([this project's](.balancer.toml)) and a task file ([example](docs/task.example.toml)) or plan. Checks run offline, so run `cargo fetch` after adding a Rust package.
 
 ## How it works
 

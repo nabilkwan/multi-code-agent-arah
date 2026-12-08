@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -18,6 +19,8 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct Store {
     dir: PathBuf,
+    /// Held while usage is read and saved.
+    usage: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -44,7 +47,10 @@ impl Snapshot {
 
 impl Store {
     pub fn open(dir: PathBuf) -> Result<Self> {
-        let store = Self { dir };
+        let store = Self {
+            dir,
+            usage: Mutex::new(()),
+        };
         std::fs::create_dir_all(store.workspace())
             .with_context(|| format!("cannot create {}", store.workspace().display()))?;
         Ok(store)
@@ -68,8 +74,13 @@ impl Store {
     }
 
     /// Reading usage renews sign-ins, which agents cannot do inside the sandbox.
-    pub fn renew(&self, config: &Config) {
-        let _ = self.snapshot(config, false);
+    pub fn renew(&self, config: &Config, name: &str) {
+        let _ = self.read_some(config, |n, cached| n == name && !cached);
+    }
+
+    /// The last readings, without starting any agent.
+    pub fn saved(&self, config: &Config) -> Result<Snapshot> {
+        self.read_some(config, |_, _| false)
     }
 
     /// Adds a line to the run log.
@@ -95,6 +106,12 @@ impl Store {
     }
 
     pub fn snapshot(&self, config: &Config, refresh: bool) -> Result<Snapshot> {
+        self.read_some(config, |_, cached| refresh || !cached)
+    }
+
+    /// `wanted` gets an agent's name and whether its last reading is recent.
+    fn read_some(&self, config: &Config, wanted: impl Fn(&str, bool) -> bool) -> Result<Snapshot> {
+        let _turn = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
         let path = self.dir.join("usage.json");
         let mut warnings = Vec::new();
         let mut saved: BTreeMap<String, Reading> = match load(&path) {
@@ -116,7 +133,7 @@ impl Store {
                 .iter()
                 .filter(|(name, agent)| {
                     let cached = saved.get(*name).is_some_and(|r| r.is_usable(now, cache));
-                    agent.enabled && (refresh || !cached)
+                    agent.enabled && wanted(name, cached)
                 })
                 .map(|(name, agent)| (name, scope.spawn(|| read(name, agent, &workspace))))
                 .collect();

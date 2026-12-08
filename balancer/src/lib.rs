@@ -5,6 +5,8 @@ pub mod doctor;
 pub mod exam;
 pub mod exec;
 pub mod inspect;
+pub mod parallel;
+pub mod plan;
 pub mod prompts;
 pub mod proxy;
 pub mod review;

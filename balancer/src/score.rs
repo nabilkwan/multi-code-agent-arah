@@ -137,14 +137,22 @@ impl Selector<'_> {
         list
     }
 
-    /// A high-risk change needs two reviewers, at least one of them highly skilled.
+    /// A high-risk change needs two reviewers, at least one of them highly skilled. If the author is
+    /// the only highly skilled agent available, the two best others review.
     pub fn reviewers(&self, author: &str) -> Option<Vec<Candidate>> {
         let mut ranked = self.rank(Role::Review, Some(author));
         if self.risk != Risk::High {
             ranked.truncate(1);
             return (!ranked.is_empty()).then_some(ranked);
         }
-        let lead = ranked.iter().position(|c| c.level == Level::High)?;
+        let lead = match ranked.iter().position(|c| c.level == Level::High) {
+            Some(lead) => lead,
+            None if self.config.agents.get(author)?.level == Level::High => 0,
+            None => return None,
+        };
+        if ranked.len() < 2 {
+            return None;
+        }
         let lead = ranked.remove(lead);
         let second = ranked.into_iter().next()?;
         Some(vec![lead, second])
@@ -413,6 +421,11 @@ mod tests {
         assert_eq!(reviewers, names(&["strong", "mid2"]));
         let (agents, _) = team(Risk::High, Role::Review, Some("mid2")).unwrap();
         assert_eq!(agents, names(&["strong", "mid"]));
-        assert!(team(Risk::High, Role::Review, Some("strong")).is_none());
+    }
+
+    #[test]
+    fn the_best_others_review_the_only_strong_author() {
+        let (agents, _) = team(Risk::High, Role::Review, Some("strong")).unwrap();
+        assert_eq!(agents, names(&["mid", "mid2"]));
     }
 }

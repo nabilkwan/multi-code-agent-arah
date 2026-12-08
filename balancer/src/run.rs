@@ -3,6 +3,7 @@ use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -25,6 +26,8 @@ use crate::{agent, checks, doctor, exam, inspect, prompts};
 const MAX_FAILURES: u32 = 3;
 /// Characters of feedback an author gets.
 const MAX_NOTES: usize = 20_000;
+/// The approved change, or the last one handed in.
+const PATCH: &str = "change.patch";
 /// A last resort against an endless loop.
 const MAX_CALLS: u32 = 20;
 
@@ -58,30 +61,56 @@ struct Ruling {
     uphold: bool,
 }
 
+/// Lets each agent do one thing at a time.
+struct Turns(BTreeMap<String, Mutex<()>>);
+
+impl Turns {
+    fn new(config: &Config) -> Self {
+        let turn = |name: &String| (name.clone(), Mutex::new(()));
+        Self(config.agents.keys().map(turn).collect())
+    }
+
+    fn wait(&self, name: &str) -> Result<MutexGuard<'_, ()>> {
+        Ok(lock(self.0.get(name).context("unknown agent")?))
+    }
+}
+
+/// No value here is left half changed, so a crash elsewhere does not make it unusable.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Asks agents and keeps everything they print.
 struct Crew<'a> {
     config: &'a Config,
     store: &'a Store,
+    turns: &'a Turns,
     folder: PathBuf,
     tools: &'a [Tool],
+    /// Starts every line shown to the user.
+    label: String,
     calls: u32,
 }
 
-impl<'a> Crew<'a> {
-    fn new(config: &'a Config, store: &'a Store, kind: &str, tools: &'a [Tool]) -> Result<Self> {
-        let time = Timestamp::now().strftime("%Y%m%d-%H%M%S%.3f").to_string();
-        let folder = store.dir().join(kind).join(time);
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&folder)?;
-        Ok(Self {
-            config,
-            store,
-            folder,
-            tools,
-            calls: 0,
-        })
+impl Crew<'_> {
+    fn say(&self, text: &str) {
+        for line in text.lines() {
+            println!("{}{line}", self.label);
+        }
+    }
+
+    /// Proves that an agent is locked in.
+    fn lock_test(&self, name: &str) -> Result<()> {
+        let _turn = self.turns.wait(name)?;
+        self.store.renew(self.config, name);
+        let agent = self.config.agents.get(name).context("unknown agent")?;
+        let problems = doctor::examine(name, agent)?;
+        ensure!(
+            problems.is_empty(),
+            "{name} is not safely locked in: {}",
+            problems.join(", ")
+        );
+        Ok(())
     }
 
     fn ask(
@@ -93,10 +122,11 @@ impl<'a> Crew<'a> {
         access: Access,
     ) -> Result<String> {
         self.calls += 1;
-        self.store.renew(self.config);
+        let _turn = self.turns.wait(name)?;
+        self.store.renew(self.config, name);
         let agent = self.config.agents.get(name).context("unknown agent")?;
         let timeout = Duration::from_secs(u64::from(self.config.agent_minutes) * 60);
-        println!("  {name}: {job}...");
+        self.say(&format!("  {name}: {job}..."));
         let result = agent::ask(name, agent, prompt, tree, access, self.tools, timeout);
         let said = match &result {
             Ok(said) => said.clone(),
@@ -140,6 +170,167 @@ impl<'a> Crew<'a> {
     }
 }
 
+/// What everyone working on a project shares.
+pub struct Team<'a> {
+    pub config: &'a Config,
+    pub store: &'a Store,
+    pub folder: PathBuf,
+    /// The project as the user left it.
+    pub root: Workspace,
+    pub project: Project,
+    /// The project with all approved changes so far.
+    head: Mutex<String>,
+    turns: Turns,
+    /// Checks can need a lot of memory, so only one set runs at a time.
+    checking: Mutex<()>,
+}
+
+pub struct Done {
+    pub started: Timestamp,
+    pub author: String,
+    pub reviewers: Vec<String>,
+    pub calls: u32,
+    pub outcome: Outcome,
+}
+
+impl<'a> Team<'a> {
+    pub fn new(config: &'a Config, store: &'a Store, repo: &Path) -> Result<Self> {
+        ensure_clean(repo)?;
+        let root = Workspace::copy(repo)?;
+        let project = Project::parse(&root.base_file(PROJECT_FILE)?)
+            .with_context(|| format!("invalid {PROJECT_FILE}"))?;
+        Ok(Self {
+            config,
+            store,
+            folder: new_folder(store, "runs")?,
+            head: Mutex::new(root.base().to_string()),
+            root,
+            project,
+            turns: Turns::new(config),
+            checking: Mutex::new(()),
+        })
+    }
+
+    /// Takes one task all the way to approval.
+    pub fn work(
+        &self,
+        task: &Task,
+        label: String,
+        folder: PathBuf,
+        snapshot: &Snapshot,
+        author: Option<&str>,
+    ) -> Result<Done> {
+        let started = Timestamp::now();
+        make_folder(&folder)?;
+        let head = lock(&self.head).clone();
+        let mut runner = Runner {
+            team: self,
+            crew: Crew {
+                config: self.config,
+                store: self.store,
+                turns: &self.turns,
+                folder,
+                tools: &self.project.tools,
+                label,
+                calls: 0,
+            },
+            task,
+            workspace: self.root.fork(&head, &head)?,
+            snapshot,
+            last_picked: &self.store.last_picked(),
+            author: String::new(),
+            reviewers: Vec::new(),
+            change: None,
+        };
+        runner.crew.say(&format!("Task: {}", task.title));
+        let outcome = match runner.start(author).and_then(|()| runner.work()) {
+            Ok(outcome) => outcome,
+            Err(e) => Outcome::Stopped(format!("{e:#}")),
+        };
+        if let Some(changes) = &runner.change {
+            let patch = runner.workspace.patch(&changes.id)?;
+            std::fs::write(runner.crew.folder.join(PATCH), patch)?;
+        }
+        Ok(Done {
+            started,
+            author: runner.author,
+            reviewers: runner.reviewers,
+            calls: runner.crew.calls,
+            outcome,
+        })
+    }
+
+    /// Says which checks fail, if any.
+    fn check(&self, change: &str) -> Result<String> {
+        let _turn = lock(&self.checking);
+        let mut failed = String::new();
+        for outcome in checks::run(&self.project, &self.root, change)? {
+            if !outcome.passed {
+                failed += &format!("Check {:?} failed:\n{}\n", outcome.name, outcome.output);
+            }
+        }
+        Ok(failed)
+    }
+
+    fn set_head(&self, head: &mut String, new: String) -> Result<()> {
+        // Saved at once, so approved work survives a crash.
+        std::fs::write(self.folder.join(PATCH), self.root.patch(&new)?)?;
+        *head = new;
+        Ok(())
+    }
+
+    /// Whether any change was approved.
+    pub fn has_changes(&self) -> bool {
+        *lock(&self.head) != self.root.base()
+    }
+
+    /// Puts all approved changes into the user's project, unless it changed in the meantime.
+    pub fn apply(&self, repo: &Path) -> Result<()> {
+        let patch = self.folder.join(PATCH);
+        let keep = || format!("approved, but not applied; it is in {}", patch.display());
+        let top = user_git(repo, &["rev-parse", "--show-toplevel"])?;
+        let top = Path::new(top.trim_end_matches('\n'));
+        ensure_clean(top).with_context(keep)?;
+        ensure!(
+            user_git(top, &["rev-parse", "HEAD"])?.trim() == self.root.base(),
+            "{}: the project has a new commit",
+            keep()
+        );
+        let patch = patch.to_str().context("bad path")?;
+        user_git(top, &["apply", "--whitespace=nowarn", patch]).with_context(keep)?;
+        Ok(())
+    }
+
+    pub fn record(
+        &self,
+        title: &str,
+        done: &Done,
+        before: &Snapshot,
+        after: &Snapshot,
+    ) -> Result<()> {
+        let names: Vec<&str> = std::iter::once(&done.author)
+            .chain(&done.reviewers)
+            .map(String::as_str)
+            .filter(|n| !n.is_empty())
+            .collect();
+        self.store.record_picks(&names)?;
+        self.store.log(&Record {
+            started: done.started,
+            ended: Timestamp::now(),
+            task: title,
+            author: &done.author,
+            reviewers: done.reviewers.iter().map(String::as_str).collect(),
+            outcome: match &done.outcome {
+                Outcome::Approved(_) => "approved",
+                Outcome::Stopped(why) => why,
+            },
+            calls: done.calls,
+            before: before.remaining(),
+            after: after.remaining(),
+        })
+    }
+}
+
 pub fn run(
     config: &Config,
     store: &Store,
@@ -148,62 +339,24 @@ pub fn run(
     author: Option<&str>,
 ) -> Result<()> {
     let _lock = store.lock()?;
-    ensure_clean(repo)?;
-    let workspace = Workspace::copy(repo)?;
-    let project = Project::parse(&workspace.base_file(PROJECT_FILE)?)
-        .with_context(|| format!("invalid {PROJECT_FILE}"))?;
+    let team = Team::new(config, store, repo)?;
     let snapshot = store.snapshot(config, true)?;
     snapshot.warn();
-    let last_picked = store.last_picked();
-    let mut runner = Runner {
-        crew: Crew::new(config, store, "runs", &project.tools)?,
-        task,
-        project: &project,
-        workspace: &workspace,
-        snapshot: &snapshot,
-        last_picked: &last_picked,
-        author: String::new(),
-        reviewers: Vec::new(),
-        change: None,
-    };
-    let started = Timestamp::now();
-    println!("Task: {}", task.title);
-    let outcome = match runner.start(author).and_then(|()| runner.work()) {
-        Ok(outcome) => outcome,
-        Err(e) => Outcome::Stopped(format!("{e:#}")),
-    };
-
-    let folder = runner.crew.folder.clone();
-    if let Some(changes) = &runner.change {
-        std::fs::write(folder.join("change.patch"), workspace.patch(changes)?)?;
-    }
-    let names: Vec<&str> = std::iter::once(runner.author.as_str())
-        .chain(runner.reviewers.iter().map(String::as_str))
-        .filter(|n| !n.is_empty())
-        .collect();
-    store.record_picks(&names)?;
-    let after = store.snapshot(config, true)?;
-    store.log(&Record {
-        started,
-        ended: Timestamp::now(),
-        task: &task.title,
-        author: &runner.author,
-        reviewers: runner.reviewers.iter().map(String::as_str).collect(),
-        outcome: match &outcome {
-            Outcome::Approved(_) => "approved",
-            Outcome::Stopped(why) => why,
-        },
-        calls: runner.crew.calls,
-        before: snapshot.remaining(),
-        after: after.remaining(),
-    })?;
-    println!("Details: {}", folder.display());
-    match outcome {
+    let folder = team.folder.clone();
+    let done = team.work(task, String::new(), folder, &snapshot, author)?;
+    team.record(
+        &task.title,
+        &done,
+        &snapshot,
+        &store.snapshot(config, true)?,
+    )?;
+    println!("Details: {}", team.folder.display());
+    match done.outcome {
         Outcome::Approved(look_at) => {
             for item in look_at {
                 println!("CHECK  {item}");
             }
-            apply(repo, &workspace, &folder.join("change.patch"))?;
+            team.apply(repo)?;
             println!("Approved. The change is in your project, uncommitted, for you to review.");
             Ok(())
         }
@@ -212,10 +365,10 @@ pub fn run(
 }
 
 struct Runner<'a> {
+    team: &'a Team<'a>,
     crew: Crew<'a>,
     task: &'a Task,
-    project: &'a Project,
-    workspace: &'a Workspace,
+    workspace: Workspace,
     snapshot: &'a Snapshot,
     last_picked: &'a BTreeMap<String, Timestamp>,
     author: String,
@@ -236,7 +389,7 @@ impl Runner<'_> {
 
     /// Picks the author, and proves that everyone involved is locked in.
     fn start(&mut self, wanted: Option<&str>) -> Result<()> {
-        let risk = inspect::expected_risk(self.task, self.project)?;
+        let risk = inspect::expected_risk(self.task, &self.team.project)?;
         let selector = self.selector(risk);
         let (author, reviewers) = match wanted {
             Some(name) => {
@@ -258,10 +411,13 @@ impl Runner<'_> {
             .into_iter()
             .map(|c| c.name)
             .collect();
-        println!("Author: {author}");
-        println!("Reviewers: {} ({risk:?} risk)", reviewers.join(", "));
+        self.crew.say(&format!("Author: {author}"));
+        self.crew.say(&format!(
+            "Reviewers: {} ({risk:?} risk)",
+            reviewers.join(", ")
+        ));
         for name in std::iter::once(&author).chain(&reviewers) {
-            lock_test(self.crew.config, self.crew.store, name)?;
+            self.crew.lock_test(name)?;
         }
         self.author = author;
         self.reviewers = reviewers;
@@ -269,50 +425,63 @@ impl Runner<'_> {
     }
 
     fn work(&mut self) -> Result<Outcome> {
-        let mut case = Case::new(&self.author);
+        let author = self.crew.config.agents.get(&self.author);
+        let mut case = Case::new(Person {
+            name: self.author.clone(),
+            level: author.context("unknown author")?.level,
+        });
         let mut feedback = String::new();
         let mut dispute = String::new();
         let mut failures = 0;
         let mut look_at = Vec::new();
         loop {
             ensure!(self.crew.calls < MAX_CALLS, "too many steps");
+            let mut failed = None;
             match case.status().clone() {
                 Status::Author => match self.write(&mut case, &feedback)? {
                     Written::Submitted(concerns) => look_at = concerns,
                     Written::Disputed(reason) => dispute = reason,
-                    Written::Failed(why) => {
-                        let why = text::clean(&why);
-                        failures += 1;
-                        println!("  not accepted:\n{}", text::tail(&why, 1000));
-                        if failures >= MAX_FAILURES {
-                            let why = format!("failed the checks {MAX_FAILURES} times");
-                            return Ok(Outcome::Stopped(why));
-                        }
-                        feedback = why;
-                    }
+                    Written::Failed(why) => failed = Some(why),
                 },
                 Status::Review(waiting) => {
                     let name = waiting.first().context("no reviewer")?;
                     let changes = self.change.as_ref().context("no change")?;
-                    let mut review = self.crew.review(name, self.task, self.workspace, changes);
+                    let mut review = self.crew.review(name, self.task, &self.workspace, changes);
                     if let Err(e) = &review {
-                        println!("  unusable review: {e:#}");
-                        review = self.crew.review(name, self.task, self.workspace, changes);
+                        self.crew.say(&format!("  unusable review: {e:#}"));
+                        review = self.crew.review(name, self.task, &self.workspace, changes);
                     }
                     let review = review.with_context(|| format!("{name} gave no usable review"))?;
-                    println!("  {name}: {:?}", review.verdict);
+                    self.crew.say(&format!("  {name}: {:?}", review.verdict));
                     if review.verdict == Verdict::Reject {
                         feedback = format!(
                             "A reviewer rejected it:\n{}",
                             prompts::findings(&review.findings)
                         );
-                        println!("{feedback}");
+                        self.crew.say(&feedback);
                     }
                     case.review(name, &changes.id, review)?;
                 }
                 Status::Judge => self.settle(&mut case, &dispute)?,
                 Status::Stuck(why) => return Ok(Outcome::Stopped(why)),
-                Status::Approved => return Ok(Outcome::Approved(look_at)),
+                Status::Approved => {
+                    let Some(why) = self.land()? else {
+                        return Ok(Outcome::Approved(look_at));
+                    };
+                    case.send_back()?;
+                    failed = Some(why);
+                }
+            }
+            if let Some(why) = failed {
+                let why = text::clean(&why);
+                failures += 1;
+                let shown = text::tail(&why, 1000);
+                self.crew.say(&format!("  not accepted:\n{shown}"));
+                if failures >= MAX_FAILURES {
+                    let why = format!("failed the checks {MAX_FAILURES} times");
+                    return Ok(Outcome::Stopped(why));
+                }
+                feedback = why;
             }
         }
     }
@@ -338,7 +507,8 @@ impl Runner<'_> {
             return Ok(match text::find_answer::<Dispute>(&said, &id) {
                 Ok(answer) if may_dispute => {
                     let reason = text::clean(&answer.dispute);
-                    println!("  {} disagrees: {reason}", self.author);
+                    self.crew
+                        .say(&format!("  {} disagrees: {reason}", self.author));
                     case.dispute()?;
                     Written::Disputed(reason)
                 }
@@ -346,30 +516,36 @@ impl Runner<'_> {
             });
         }
 
-        let report = inspect::inspect(self.task, self.project, &changes)?;
+        let report = inspect::inspect(self.task, &self.team.project, &changes)?;
         if !report.problems.is_empty() {
             let list: Vec<String> = report.problems.into_iter().collect();
             return Ok(Written::Failed(list.join("\n")));
         }
-        println!("  running checks...");
-        let mut failed = String::new();
-        for outcome in checks::run(self.project, self.workspace, &changes.id)? {
-            if !outcome.passed {
-                failed += &format!("Check {:?} failed:\n{}\n", outcome.name, outcome.output);
-            }
-        }
+        self.crew.say("  running checks...");
+        let failed = self.team.check(&changes.id)?;
         if !failed.is_empty() {
             return Ok(Written::Failed(failed));
         }
 
+        // Kept even if nobody can review it.
+        let id = changes.id.clone();
+        self.change = Some(changes);
         let reviewers = self
             .selector(report.risk)
             .reviewers(&self.author)
-            .with_context(|| format!("not enough reviewers for {:?} risk", report.risk))?;
+            .with_context(|| {
+                let concerns: Vec<String> = report.concerns.iter().cloned().collect();
+                let why = if concerns.is_empty() {
+                    "risky file or code".to_string()
+                } else {
+                    concerns.join(", ")
+                };
+                format!("not enough reviewers for {:?} risk ({why})", report.risk)
+            })?;
         let mut people = Vec::new();
         for reviewer in reviewers {
             if !self.reviewers.contains(&reviewer.name) {
-                lock_test(self.crew.config, self.crew.store, &reviewer.name)?;
+                self.crew.lock_test(&reviewer.name)?;
                 self.reviewers.push(reviewer.name.clone());
             }
             people.push(Person {
@@ -377,9 +553,46 @@ impl Runner<'_> {
                 level: reviewer.level,
             });
         }
-        case.submit(&changes.id, report.risk, people)?;
-        self.change = Some(changes);
-        Ok(Written::Submitted(report.concerns.into_iter().collect()))
+        let mut concerns: Vec<String> = report.concerns.into_iter().collect();
+        if report.risk == Risk::High && people.iter().all(|p| p.level != Level::High) {
+            concerns.push("high risk, but no reviewer has a high skill level".into());
+        }
+        case.submit(&id, report.risk, people)?;
+        Ok(Written::Submitted(concerns))
+    }
+
+    /// Adds the approved change to everyone's work. If they do not fit together, says why.
+    fn land(&mut self) -> Result<Option<String>> {
+        let team = self.team;
+        let mut head = lock(&team.head);
+        let change = self.change.as_ref().context("no change")?.id.clone();
+        // Nothing was added since the task started, so the checks ran on exactly this.
+        if *head == self.workspace.base() {
+            team.set_head(&mut head, change)?;
+            return Ok(None);
+        }
+        let Some(merged) = self.workspace.merge(&head, &change)? else {
+            self.change = None;
+            self.workspace = team.root.fork(&head, &head)?;
+            return Ok(Some(
+                "Another task changed the same files first. The folder now holds that task's work \
+                 instead of yours. Do your task again on top of it."
+                    .into(),
+            ));
+        };
+        self.crew
+            .say("  running checks with the other tasks' work...");
+        let failed = team.check(&merged)?;
+        if failed.is_empty() {
+            team.set_head(&mut head, merged)?;
+            return Ok(None);
+        }
+        self.change = None;
+        self.workspace = team.root.fork(&head, &merged)?;
+        Ok(Some(format!(
+            "It works alone, but not together with other tasks' work, which is now in the folder \
+             too.\n{failed}"
+        )))
     }
 
     fn settle(&mut self, case: &mut Case, reason: &str) -> Result<()> {
@@ -391,18 +604,19 @@ impl Runner<'_> {
         let Some(judge) = judge else {
             return case.no_judge();
         };
-        lock_test(self.crew.config, self.crew.store, &judge.name)?;
+        self.crew.lock_test(&judge.name)?;
         let id = text::secret_id()?;
         let reason = text::tail(reason, 4000);
         let prompt = prompts::judge(self.task, case.findings(), reason, &id);
         let changes = self.change.as_ref().context("no change")?;
         let said = self
             .crew
-            .ask_about(&judge.name, "judge", &prompt, self.workspace, changes)?;
+            .ask_about(&judge.name, "judge", &prompt, &self.workspace, changes)?;
         let ruling: Ruling = text::find_answer(&said, &id)
             .with_context(|| format!("{} gave no usable ruling", judge.name))?;
         let side = if ruling.uphold { "reviewer" } else { "author" };
-        println!("  {} sides with the {side}", judge.name);
+        self.crew
+            .say(&format!("  {} sides with the {side}", judge.name));
         let judge = Person {
             name: judge.name,
             level: judge.level,
@@ -417,15 +631,19 @@ enum Written {
     Failed(String),
 }
 
-fn lock_test(config: &Config, store: &Store, name: &str) -> Result<()> {
-    store.renew(config);
-    let agent = config.agents.get(name).context("unknown agent")?;
-    let problems = doctor::examine(name, agent)?;
-    ensure!(
-        problems.is_empty(),
-        "{name} is not safely locked in: {}",
-        problems.join(", ")
-    );
+fn new_folder(store: &Store, kind: &str) -> Result<PathBuf> {
+    let time = Timestamp::now().strftime("%Y%m%d-%H%M%S%.3f").to_string();
+    let folder = store.dir().join(kind).join(time);
+    make_folder(&folder)?;
+    Ok(folder)
+}
+
+/// What agents say may be private.
+fn make_folder(folder: &Path) -> Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(folder)?;
     Ok(())
 }
 
@@ -443,22 +661,6 @@ fn ensure_clean(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Puts the change into the user's project, unless it changed in the meantime.
-fn apply(repo: &Path, workspace: &Workspace, patch: &Path) -> Result<()> {
-    let keep = || format!("approved, but not applied; it is in {}", patch.display());
-    let top = user_git(repo, &["rev-parse", "--show-toplevel"])?;
-    let top = Path::new(top.trim_end_matches('\n'));
-    ensure_clean(top).with_context(keep)?;
-    ensure!(
-        user_git(top, &["rev-parse", "HEAD"])?.trim() == workspace.base(),
-        "{}: the project has a new commit",
-        keep()
-    );
-    let patch = patch.to_str().context("bad path")?;
-    user_git(top, &["apply", "--whitespace=nowarn", patch]).with_context(keep)?;
-    Ok(())
-}
-
 /// Tests how well an agent reviews.
 pub fn examine(
     config: &Config,
@@ -467,8 +669,16 @@ pub fn examine(
     cases: &[exam::Case],
 ) -> Result<exam::Marks> {
     let _lock = store.lock()?;
-    lock_test(config, store, name)?;
-    let mut crew = Crew::new(config, store, "exams", &[])?;
+    let mut crew = Crew {
+        config,
+        store,
+        turns: &Turns::new(config),
+        folder: new_folder(store, "exams")?,
+        tools: &[],
+        label: String::new(),
+        calls: 0,
+    };
+    crew.lock_test(name)?;
     let mut marks = exam::Marks::default();
     for case in cases {
         let paper = case.paper()?;

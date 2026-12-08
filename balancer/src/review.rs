@@ -110,7 +110,7 @@ struct Rejection {
 
 /// One task's path through review. Nothing here depends on an agent following instructions.
 pub struct Case {
-    author: String,
+    author: Person,
     change: String,
     reviewers: Vec<Person>,
     approved: BTreeSet<String>,
@@ -121,9 +121,9 @@ pub struct Case {
 }
 
 impl Case {
-    pub fn new(author: &str) -> Self {
+    pub fn new(author: Person) -> Self {
         Self {
-            author: author.to_string(),
+            author,
             change: String::new(),
             reviewers: Vec::new(),
             approved: BTreeSet::new(),
@@ -165,7 +165,10 @@ impl Case {
         );
         let names: BTreeSet<_> = reviewers.iter().map(|r| &r.name).collect();
         ensure!(names.len() == reviewers.len(), "a reviewer is listed twice");
-        ensure!(!names.contains(&self.author), "the author cannot review");
+        ensure!(
+            !names.contains(&self.author.name),
+            "the author cannot review"
+        );
         ensure!(
             reviewers.iter().all(|r| r.level >= Level::Medium),
             "a reviewer's skill level is too low"
@@ -176,8 +179,9 @@ impl Case {
                 "a high-risk change needs two reviewers"
             );
             ensure!(
-                reviewers.iter().any(|r| r.level == Level::High),
-                "a high-risk change needs a highly skilled reviewer"
+                self.author.level == Level::High
+                    || reviewers.iter().any(|r| r.level == Level::High),
+                "a high-risk change needs a highly skilled reviewer or author"
             );
         } else {
             ensure!(!reviewers.is_empty(), "a change needs a reviewer");
@@ -238,7 +242,7 @@ impl Case {
     pub fn judge(&mut self, judge: &Person, uphold: bool) -> Result<()> {
         ensure!(self.status == Status::Judge, "there is no dispute");
         ensure!(judge.level == Level::High, "a judge must be highly skilled");
-        ensure!(judge.name != self.author, "the author cannot judge");
+        ensure!(judge.name != self.author.name, "the author cannot judge");
         ensure!(
             self.reviewers.iter().all(|r| r.name != judge.name),
             "a reviewer of this change cannot judge it"
@@ -253,6 +257,14 @@ impl Case {
             self.approved.insert(rejection.by);
             self.next_review();
         }
+        Ok(())
+    }
+
+    /// An approved change does not work together with other approved changes.
+    pub fn send_back(&mut self) -> Result<()> {
+        ensure!(self.status == Status::Approved, "nothing was approved");
+        self.status = Status::Author;
+        self.approved.clear();
         Ok(())
     }
 
@@ -307,7 +319,7 @@ mod tests {
         }
     }
     fn started(risk: Risk, reviewers: Vec<Person>) -> Case {
-        let mut case = Case::new("author");
+        let mut case = Case::new(mid("author"));
         case.submit("v1", risk, reviewers).unwrap();
         case
     }
@@ -368,7 +380,16 @@ mod tests {
             (Risk::High, vec![high("a"), high("a")]),
             (Risk::High, vec![high("a"), person("b", Level::Low)]),
         ] {
-            assert!(Case::new("author").submit("v1", risk, team).is_err());
+            assert!(Case::new(mid("author")).submit("v1", risk, team).is_err());
+        }
+        for (team, fine) in [
+            (vec![mid("a"), mid("b")], true),
+            (vec![mid("a")], false),
+            (vec![mid("a"), person("b", Level::Low)], false),
+            (vec![mid("a"), high("author")], false),
+        ] {
+            let mut case = Case::new(high("author"));
+            assert_eq!(case.submit("v1", Risk::High, team).is_ok(), fine);
         }
     }
 

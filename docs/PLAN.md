@@ -179,7 +179,7 @@ A reviewer can approve bad code, or reject good code and cause a needless "fix".
 | Reviewers cannot edit | Their copy of the project is read-only |
 | Rejections need proof | A changed file and line, what to do, what should happen and what happens instead |
 | Second opinion | The author may dispute a rejection once. A high-level agent that has not reviewed the change decides, or else the user |
-| Extra review for risk | High-risk changes need two reviewers, one of them high-level, plus the user. Risky files, removed tests and switched-off checks raise the risk automatically |
+| Extra review for risk | High-risk changes need two reviewers, one of them high-level, plus the user. If the author is the only high-level agent available, the two best others review. Risky files, removed tests and switched-off checks raise the risk automatically |
 | Retry cap | Three rejections stop the task |
 
 ### Reviewer exam
