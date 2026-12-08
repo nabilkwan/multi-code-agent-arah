@@ -59,14 +59,19 @@ fn ten() -> u32 {
 impl Task {
     pub fn parse(text: &str) -> Result<Self> {
         let task: Self = toml::from_str(text)?;
-        for (name, value) in [("title", &task.title), ("goal", &task.goal)] {
+        task.validate()?;
+        Ok(task)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for (name, value) in [("title", &self.title), ("goal", &self.goal)] {
             ensure!(!value.trim().is_empty(), "{name} must not be empty");
         }
-        ensure!(!task.criteria.is_empty(), "criteria must not be empty");
-        ensure!(!task.files.is_empty(), "files must not be empty");
-        globs(&task.files)?;
-        globs(&task.unlock)?;
-        Ok(task)
+        ensure!(!self.criteria.is_empty(), "criteria must not be empty");
+        ensure!(!self.files.is_empty(), "files must not be empty");
+        globs(&self.files)?;
+        globs(&self.unlock)?;
+        Ok(())
     }
 }
 

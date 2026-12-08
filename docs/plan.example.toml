@@ -1,0 +1,23 @@
+# These two share no files, so they run at the same time.
+[[tasks]]
+id = "parser"
+title = "Read dates"
+goal = "`parse_date` turns \"2026-12-08\" into a date."
+criteria = ["Invalid dates give an error", "Tests cover both"]
+files = ["src/date.rs"]
+
+[[tasks]]
+id = "table"
+title = "Print tables"
+goal = "`print_table` lines up the columns of a list of rows."
+criteria = ["Columns line up", "A test covers it"]
+files = ["src/table.rs"]
+
+# Starts once both are approved, and sees their work.
+[[tasks]]
+id = "report"
+title = "Show the report"
+goal = "`report` prints every date in a table."
+criteria = ["Uses parse_date and print_table", "A test covers it"]
+files = ["src/report.rs", "src/lib.rs"]
+needs = ["parser", "table"]   # ids of earlier tasks

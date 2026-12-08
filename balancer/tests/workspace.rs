@@ -125,3 +125,59 @@ fn folders_without_git_are_refused() {
     let temp = TempDir::new().unwrap();
     assert!(Workspace::copy(temp.path()).is_err());
 }
+
+/// Lets two people change the same project and combines their work.
+fn combine(mine: impl Fn(&Path), theirs: impl Fn(&Path)) -> Option<Vec<String>> {
+    let repo = repo();
+    let root = Workspace::copy(repo.path()).unwrap();
+    let edit = |change: &dyn Fn(&Path)| {
+        let workspace = root.fork(root.base(), root.base()).unwrap();
+        change(workspace.tree());
+        let id = workspace.changes().unwrap().id;
+        (workspace, id)
+    };
+    let (_, head) = edit(&theirs);
+    let (workspace, change) = edit(&mine);
+    let merged = workspace.merge(&head, &change).unwrap()?;
+    let result = root.fork(&head, &merged).unwrap();
+    let mut names: Vec<String> = fs::read_dir(result.tree())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    Some(names)
+}
+
+fn put(name: &'static str, text: &'static str) -> impl Fn(&Path) {
+    move |dir| {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+}
+
+#[test]
+fn separate_changes_are_combined() {
+    let names = combine(put("mine", "1"), |dir| {
+        fs::write(dir.join("theirs"), "2").unwrap();
+        fs::remove_file(dir.join("old.txt")).unwrap();
+    });
+    assert_eq!(names.unwrap(), [".gitignore", "a.txt", "mine", "theirs"]);
+}
+
+#[test]
+fn changes_that_would_lose_edits_are_not_combined() {
+    let remove = |dir: &Path| fs::remove_file(dir.join("a.txt")).unwrap();
+    for names in [
+        combine(put("a.txt", "mine"), put("a.txt", "theirs")),
+        combine(put("a.txt", "same"), put("a.txt", "same")),
+        combine(put("a.txt", "one\nmine\n"), put("a.txt", "theirs\none\n")),
+        combine(put("new", "mine"), put("new", "theirs")),
+        combine(put("a.txt", "mine"), remove),
+        combine(remove, put("a.txt", "theirs")),
+        combine(put("x", "a file"), put("x/y", "in a folder")),
+        combine(put("x/y", "in a folder"), put("x", "a file")),
+    ] {
+        assert_eq!(names, None);
+    }
+}

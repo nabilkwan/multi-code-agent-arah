@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -14,6 +15,8 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 /// sees the files, so it cannot plant git settings or hooks that would run outside the sandbox.
 pub struct Workspace {
     temp: TempDir,
+    /// Shared by all workspaces for the same project.
+    repository: Arc<TempDir>,
     tree: PathBuf,
     /// The tree is the user's own checkout instead of a copy.
     own_checkout: bool,
@@ -59,6 +62,46 @@ impl Workspace {
         Ok(workspace)
     }
 
+    /// Another workspace for the same project. It starts from `base` and shows the files of `files`.
+    pub fn fork(&self, base: &str, files: &str) -> Result<Self> {
+        let temp = TempDir::new()?;
+        let workspace = Self {
+            tree: temp.path().join("tree"),
+            temp,
+            repository: self.repository.clone(),
+            own_checkout: false,
+            base: base.to_string(),
+        };
+        workspace.export(files, &workspace.tree)?;
+        Ok(workspace)
+    }
+
+    /// Adds a change to `head`, or gives nothing if that would touch anyone else's work.
+    pub fn merge(&self, head: &str, change: &str) -> Result<Option<String>> {
+        let index = self.temp.path().join("merge-index");
+        let _ = std::fs::remove_file(&index);
+        let step = |args: &[&str]| run(self.command().env("GIT_INDEX_FILE", &index).args(args));
+        step(&[
+            "read-tree",
+            "-i",
+            "-m",
+            "--aggressive",
+            &self.base,
+            head,
+            change,
+        ])?;
+        // Fails if a file was changed on both sides.
+        let Ok(merged) = step(&["write-tree"]) else {
+            return Ok(None);
+        };
+        let merged = merged.trim().to_string();
+        let difference = |from: &str, to: &str| {
+            self.git(&["diff-tree", "-r", "-z", "--raw", "--no-renames", from, to])
+        };
+        let intact = difference(&self.base, change)? == difference(head, &merged)?;
+        Ok(intact.then_some(merged))
+    }
+
     fn new(repo: &Path) -> Result<Self> {
         let top = run(git()
             .arg("-C")
@@ -72,8 +115,8 @@ impl Workspace {
             .args(["rev-parse", "HEAD^{commit}"]))
         .context("the repository has no commits")?;
         let base = base.trim().to_string();
-        let temp = TempDir::new()?;
-        let copy = temp.path().join("git");
+        let repository = TempDir::new()?;
+        let copy = repository.path().join("git");
         run(git()
             .args(["init", "-q", "--bare", "--template="])
             .arg(&copy))?;
@@ -84,7 +127,8 @@ impl Workspace {
             .arg(format!("file://{}", top.display()))
             .arg("HEAD"))?;
         let workspace = Self {
-            temp,
+            temp: TempDir::new()?,
+            repository: Arc::new(repository),
             tree: top,
             own_checkout: false,
             base,
@@ -98,8 +142,8 @@ impl Workspace {
         &self.base
     }
 
-    /// The change as a patch, byte for byte.
-    pub fn patch(&self, changes: &Changes) -> Result<Vec<u8>> {
+    /// A change as a patch, byte for byte.
+    pub fn patch(&self, id: &str) -> Result<Vec<u8>> {
         run_bytes(self.command().args([
             "diff",
             "--binary",
@@ -109,7 +153,7 @@ impl Workspace {
             "--no-ext-diff",
             "--no-textconv",
             &self.base,
-            &changes.id,
+            id,
             "--",
         ]))
     }
@@ -151,7 +195,7 @@ impl Workspace {
         let _ = std::fs::remove_file(&index);
         let step = |args: &[&str]| {
             run(git()
-                .env("GIT_DIR", self.temp.path().join("git"))
+                .env("GIT_DIR", self.repository.path().join("git"))
                 .env("GIT_WORK_TREE", to)
                 .env("GIT_INDEX_FILE", &index)
                 .current_dir(to)
@@ -184,7 +228,7 @@ impl Workspace {
     fn command(&self) -> Command {
         let mut command = git();
         command
-            .env("GIT_DIR", self.temp.path().join("git"))
+            .env("GIT_DIR", self.repository.path().join("git"))
             .env("GIT_WORK_TREE", &self.tree)
             .env("GIT_INDEX_FILE", self.temp.path().join("index"));
         if self.tree.is_dir() {

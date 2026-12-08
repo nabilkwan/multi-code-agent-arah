@@ -1,5 +1,8 @@
 //! Full runs with fake agents in real sandboxes. They use no credits.
 
+#[path = "run/parallel.rs"]
+mod parallel;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -342,10 +345,29 @@ fn high_risk_needs_two_reviewers_and_one_strong() {
 }
 
 #[test]
+fn the_only_strong_author_is_reviewed_by_two_others() {
+    let world = |second: &str| {
+        World::new()
+            .agent("ann", "high", 0.9, GOOD, "exit 1", "exit 1")
+            .reviewer(YES)
+            .agent("jo", "medium", 0.3, "exit 1", second, "exit 1")
+    };
+    let result = world(YES).run_with("risk = \"high\"");
+    result.approved();
+    assert_eq!(result.asked("review"), 2);
+    let warning = "CHECK  high risk, but no reviewer has a high skill level";
+    assert!(result.text.contains(warning), "{}", result.text);
+    world(NO)
+        .run_with("risk = \"high\"")
+        .stopped("failed the checks");
+}
+
+#[test]
 fn risk_found_in_the_change_adds_a_reviewer() {
     let writes = "echo 'hello; rm -rf x' > src/a.txt";
     let result = World::new().author(writes).reviewer(YES).run();
-    result.stopped("not enough reviewers for High risk");
+    result.stopped("not enough reviewers for High risk (risky file or code)");
+    assert!(result.records.iter().any(|p| p.ends_with("change.patch")));
     let result = World::new()
         .author(writes)
         .reviewer(YES)

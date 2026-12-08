@@ -7,11 +7,12 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use balancer::config::{self, Config, Risk, Role};
+use balancer::plan::Plan;
 use balancer::score::{self, Candidate, Selector};
 use balancer::store::Store;
 use balancer::task::{PROJECT_FILE, Project, Task};
 use balancer::workspace::Workspace;
-use balancer::{checks, doctor, exam, inspect, run};
+use balancer::{checks, doctor, exam, inspect, parallel, run};
 
 /// Picks the coding agent with the most credits to spare.
 #[derive(Parser)]
@@ -65,6 +66,16 @@ enum Cmd {
         #[arg(long)]
         author: Option<String>,
     },
+    /// Have several agents do a plan's tasks at the same time
+    Parallel {
+        plan: PathBuf,
+        /// The project
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// How many tasks to work on at once
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=4))]
+        authors: u8,
+    },
     /// Test how well agents review code (uses credits)
     Exam {
         /// Only this agent
@@ -114,6 +125,16 @@ fn main() -> Result<()> {
                 author.as_deref(),
             )
         }
+        Cmd::Parallel {
+            plan,
+            repo,
+            authors,
+        } => {
+            let config = Config::load(&path)?;
+            let store = Store::open(config::state_dir()?)?;
+            let plan = Plan::parse(&read_file(&plan)?).context("invalid plan")?;
+            parallel::run(&config, &store, &plan, &repo, authors.into())
+        }
         Cmd::Exam { agent, cases, yes } => {
             hold_exam(&Config::load(&path)?, agent.as_deref(), cases, yes)
         }
@@ -121,10 +142,12 @@ fn main() -> Result<()> {
     }
 }
 
+fn read_file(path: &Path) -> Result<String> {
+    std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
+}
+
 fn load_task(path: &Path) -> Result<Task> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    Task::parse(&text).context("invalid task")
+    Task::parse(&read_file(path)?).context("invalid task")
 }
 
 fn hold_exam(config: &Config, only: Option<&str>, count: Option<usize>, yes: bool) -> Result<()> {
@@ -358,7 +381,9 @@ fn pick(
     let Some(pick) = picked else {
         if matches!(role, Role::Code | Role::Review) && !selector.rank(role, author).is_empty() {
             match risk {
-                Risk::High => bail!("high risk needs two reviewers, one with a high skill level"),
+                Risk::High => bail!(
+                    "high risk needs two reviewers, and a high skill level in one of them or the author"
+                ),
                 _ => bail!("no other agent is available to review the code"),
             }
         }
