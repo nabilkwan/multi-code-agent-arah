@@ -10,8 +10,8 @@ use crate::text;
 /// Linux refuses program arguments a little longer than this.
 const MAX_PROMPT: usize = 120_000;
 
-/// Antigravity quits when it wants a command that nobody is there to allow.
-const READ_COMMANDS: &str = r#"{"permissions":{"allow":["command(cat)","command(grep)","command(head)","command(ls)","command(tail)","command(wc)"]}}"#;
+/// Antigravity quits when it wants something nobody is there to allow.
+const READ_PERMISSIONS: &str = r#"{"permissions":{"allow":["command(cat)","command(grep)","command(head)","command(ls)","command(tail)","command(wc)","read_file(/work)"]}}"#;
 const READ_ADVICE: &str = "Use your file tools instead of shell commands. The only commands that \
                            work here are cat, grep, head, ls, tail and wc.\n";
 
@@ -78,7 +78,7 @@ fn arguments(agent: &Agent, access: Access) -> Vec<&str> {
             },
         ],
         ReaderKind::Antigravity => {
-            vec!["--mode", "accept-edits", "--settings", READ_COMMANDS]
+            vec!["--mode", "accept-edits", "--settings", READ_PERMISSIONS]
         }
         ReaderKind::Kiro => vec![
             "chat",
@@ -94,4 +94,22 @@ fn arguments(agent: &Agent, access: Access) -> Vec<&str> {
         args.extend(["--model", model]);
     }
     args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::WORK;
+
+    #[test]
+    fn antigravity_may_read_files_only_in_the_project() {
+        let settings: serde_json::Value = serde_json::from_str(READ_PERMISSIONS).unwrap();
+        let allowed = settings["permissions"]["allow"].as_array().unwrap();
+        let reads: Vec<_> = allowed
+            .iter()
+            .filter_map(|rule| rule.as_str())
+            .filter(|rule| rule.starts_with("read_file"))
+            .collect();
+        assert_eq!(reads, [format!("read_file({WORK})")]);
+    }
 }
