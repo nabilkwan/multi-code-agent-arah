@@ -7,6 +7,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use balancer::config::{self, Config, Risk, Role};
+use balancer::outside::Real;
 use balancer::plan::Plan;
 use balancer::score::{self, Candidate, Selector};
 use balancer::store::Store;
@@ -118,6 +119,7 @@ fn main() -> Result<()> {
             let config = Config::load(&path)?;
             let store = Store::open(config::state_dir()?)?;
             run::run(
+                &Real,
                 &config,
                 &store,
                 &load_task(&task)?,
@@ -133,7 +135,7 @@ fn main() -> Result<()> {
             let config = Config::load(&path)?;
             let store = Store::open(config::state_dir()?)?;
             let plan = Plan::parse(&read_file(&plan)?).context("invalid plan")?;
-            parallel::run(&config, &store, &plan, &repo, authors.into())
+            parallel::run(&Real, &config, &store, &plan, &repo, authors.into())
         }
         Cmd::Exam { agent, cases, yes } => {
             hold_exam(&Config::load(&path)?, agent.as_deref(), cases, yes)
@@ -178,7 +180,7 @@ fn hold_exam(config: &Config, only: Option<&str>, count: Option<usize>, yes: boo
     let mut failed = false;
     for name in names {
         println!("{name}");
-        match run::examine(config, &store, name, &cases) {
+        match run::examine(&Real, config, &store, name, &cases) {
             Ok(marks) => {
                 println!(
                     "{name}: caught {} of {} bugs, wrongly rejected {} of {} correct changes",

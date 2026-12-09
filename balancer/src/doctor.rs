@@ -3,11 +3,11 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 
-use crate::config::{Agent, ReaderKind};
+use crate::agents;
+use crate::config::Agent;
 use crate::sandbox::{Access, Login, Sandbox, find_binary};
 use crate::temp::TempDir;
 use crate::text;
-use crate::usage::{antigravity, claude};
 
 const TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -57,11 +57,7 @@ pub fn examine(name: &str, agent: &Agent) -> Result<Vec<String>> {
         "the sandbox did not start"
     );
 
-    let args: &[&str] = match agent.reader {
-        ReaderKind::Antigravity => antigravity::ARGS,
-        ReaderKind::Claude => claude::ARGS,
-        ReaderKind::Kiro => &["chat", "--list-models"],
-    };
+    let args = agents::of(agent.reader).probe();
     let file = binary.file_name().unwrap_or_default().to_string_lossy();
     let show_errors = ["sh", "-c", r#"exec "$@" 2>&1"#, "sh", &*file];
     let output = sandbox()

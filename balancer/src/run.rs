@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,9 @@ use anyhow::{Context, Result, bail, ensure};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::agent::Request;
 use crate::config::{Config, Level, Risk, Role};
+use crate::outside::Outside;
 use crate::prompts::PATCH_FILE;
 use crate::record::{self, Landed, RunRecord, TaskRecord};
 use crate::review::{Case, Person, Review, Status, Verdict};
@@ -21,7 +23,7 @@ use crate::task::{PROJECT_FILE, Project, Task};
 use crate::temp::TempDir;
 use crate::text;
 use crate::workspace::{Changes, Workspace};
-use crate::{agent, checks, doctor, exam, inspect, prompts};
+use crate::{exam, inspect, prompts};
 
 /// Failed checks before the task stops. Rejections have their own limit.
 const MAX_FAILURES: u32 = 3;
@@ -68,16 +70,23 @@ struct Ruling {
 }
 
 /// Lets each agent do one thing at a time.
-struct Turns(BTreeMap<String, Mutex<()>>);
+struct Turns {
+    agents: BTreeMap<String, Mutex<()>>,
+    /// Agents that proved to be locked in.
+    tested: Mutex<BTreeSet<String>>,
+}
 
 impl Turns {
     fn new(config: &Config) -> Self {
         let turn = |name: &String| (name.clone(), Mutex::new(()));
-        Self(config.agents.keys().map(turn).collect())
+        Self {
+            agents: config.agents.keys().map(turn).collect(),
+            tested: Mutex::default(),
+        }
     }
 
     fn wait(&self, name: &str) -> Result<MutexGuard<'_, ()>> {
-        Ok(lock(self.0.get(name).context("unknown agent")?))
+        Ok(lock(self.agents.get(name).context("unknown agent")?))
     }
 }
 
@@ -88,6 +97,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Asks agents and keeps everything they print.
 struct Crew<'a> {
+    outside: &'a dyn Outside,
     config: &'a Config,
     store: &'a Store,
     turns: &'a Turns,
@@ -105,17 +115,23 @@ impl Crew<'_> {
         }
     }
 
-    /// Proves that an agent is locked in.
+    /// Proves that an agent is locked in. Nobody uses an agent before its test, so this never has to
+    /// wait for one that is working.
     fn lock_test(&self, name: &str) -> Result<()> {
+        let mut tested = lock(&self.turns.tested);
+        if tested.contains(name) {
+            return Ok(());
+        }
         let _turn = self.turns.wait(name)?;
         self.store.renew(self.config, name);
         let agent = self.config.agents.get(name).context("unknown agent")?;
-        let problems = doctor::examine(name, agent)?;
+        let problems = self.outside.lock_test(name, agent)?;
         ensure!(
             problems.is_empty(),
             "{name} is not safely locked in: {}",
             problems.join(", ")
         );
+        tested.insert(name.to_string());
         Ok(())
     }
 
@@ -133,7 +149,15 @@ impl Crew<'_> {
         let agent = self.config.agents.get(name).context("unknown agent")?;
         let timeout = Duration::from_secs(u64::from(self.config.agent_minutes) * 60);
         self.say(&format!("  {name}: {job}..."));
-        let result = agent::ask(name, agent, prompt, tree, access, self.tools, timeout);
+        let result = self.outside.ask(&Request {
+            name,
+            agent,
+            prompt,
+            tree,
+            access,
+            tools: self.tools,
+            timeout,
+        });
         let said = match &result {
             Ok(said) => said.clone(),
             Err(e) => format!("{e:#}"),
@@ -178,6 +202,7 @@ impl Crew<'_> {
 
 /// What everyone working on a project shares.
 pub struct Team<'a> {
+    outside: &'a dyn Outside,
     pub config: &'a Config,
     pub store: &'a Store,
     pub folder: PathBuf,
@@ -227,12 +252,18 @@ pub fn warn(result: Result<()>) {
 }
 
 impl<'a> Team<'a> {
-    pub fn new(config: &'a Config, store: &'a Store, repo: &Path) -> Result<Self> {
+    pub fn new(
+        outside: &'a dyn Outside,
+        config: &'a Config,
+        store: &'a Store,
+        repo: &Path,
+    ) -> Result<Self> {
         ensure_clean(repo)?;
         let root = Workspace::copy(repo)?;
         let project = Project::parse(&root.base_file(PROJECT_FILE)?)
             .with_context(|| format!("invalid {PROJECT_FILE}"))?;
         Ok(Self {
+            outside,
             config,
             store,
             folder: new_folder(store, "runs")?,
@@ -259,6 +290,7 @@ impl<'a> Team<'a> {
         let mut runner = Runner {
             team: self,
             crew: Crew {
+                outside: self.outside,
                 config: self.config,
                 store: self.store,
                 turns: &self.turns,
@@ -324,7 +356,7 @@ impl<'a> Team<'a> {
     fn check(&self, change: &str) -> Result<String> {
         let _turn = lock(&self.checking);
         let mut failed = String::new();
-        for outcome in checks::run(&self.project, &self.root, change)? {
+        for outcome in self.outside.check(&self.project, &self.root, change)? {
             if !outcome.passed {
                 failed += &format!("Check {:?} failed:\n{}\n", outcome.name, outcome.output);
             }
@@ -404,6 +436,7 @@ impl<'a> Team<'a> {
 }
 
 pub fn run(
+    outside: &dyn Outside,
     config: &Config,
     store: &Store,
     task: &Task,
@@ -411,7 +444,7 @@ pub fn run(
     author: Option<&str>,
 ) -> Result<()> {
     let _lock = store.lock()?;
-    let team = Team::new(config, store, repo)?;
+    let team = Team::new(outside, config, store, repo)?;
     let snapshot = store.snapshot(config, true)?;
     snapshot.warn();
     let folder = team.folder.clone();
@@ -503,7 +536,7 @@ impl Runner<'_> {
     }
 
     fn work(&mut self, case: &mut Case) -> Result<Outcome> {
-        let mut feedback = String::new();
+        let mut feedback = Feedback::None;
         let mut dispute = String::new();
         let mut failures = 0;
         let mut look_at = Vec::new();
@@ -527,11 +560,12 @@ impl Runner<'_> {
                     let review = review.with_context(|| format!("{name} gave no usable review"))?;
                     self.crew.say(&format!("  {name}: {:?}", review.verdict));
                     if review.verdict == Verdict::Reject {
-                        feedback = format!(
+                        let text = format!(
                             "A reviewer rejected it:\n{}",
                             prompts::findings(&review.findings)
                         );
-                        self.crew.say(&feedback);
+                        self.crew.say(&text);
+                        feedback = Feedback::Rejected(text);
                     }
                     case.review(name, &changes.id, review)?;
                 }
@@ -555,18 +589,18 @@ impl Runner<'_> {
                     let why = format!("failed the checks {MAX_FAILURES} times");
                     return Ok(Outcome::Stopped(why));
                 }
-                feedback = why;
+                feedback = Feedback::Failed(why);
             }
         }
     }
 
     /// The author's turn, followed by the checks that no AI can overrule.
-    fn write(&mut self, case: &mut Case, feedback: &str) -> Result<Written> {
+    fn write(&mut self, case: &mut Case, feedback: &Feedback) -> Result<Written> {
         let id = text::secret_id()?;
         let may_dispute = case.may_dispute();
         // After a failed check, the rejection before it still has to be dealt with.
-        let mut notes = feedback.to_string();
-        if !case.findings().is_empty() && !feedback.starts_with("A reviewer") {
+        let mut notes = feedback.text().to_string();
+        if !case.findings().is_empty() && !matches!(feedback, Feedback::Rejected(_)) {
             notes += "\nThe reviewer's findings still apply:\n";
             notes += &prompts::findings(case.findings());
         }
@@ -675,7 +709,7 @@ impl Runner<'_> {
             .selector(Risk::Normal)
             .rank(Role::Review, Some(&self.author))
             .into_iter()
-            .find(|c| c.level == Level::High && !case.is_reviewer(&c.name));
+            .find(|c| self.person(&c.name).is_ok_and(|p| case.may_judge(&p)));
         let Some(judge) = judge else {
             return case.no_judge();
         };
@@ -694,6 +728,22 @@ impl Runner<'_> {
             .say(&format!("  {} sides with the {side}", judge.name));
         let judge = self.person(&judge.name)?;
         case.judge(&judge, ruling.uphold, &text::clean(&ruling.reason))
+    }
+}
+
+/// What the author is told before writing again.
+enum Feedback {
+    None,
+    Rejected(String),
+    Failed(String),
+}
+
+impl Feedback {
+    fn text(&self) -> &str {
+        match self {
+            Self::None => "",
+            Self::Rejected(text) | Self::Failed(text) => text,
+        }
     }
 }
 
@@ -735,6 +785,7 @@ fn ensure_clean(repo: &Path) -> Result<()> {
 
 /// Tests how well an agent reviews.
 pub fn examine(
+    outside: &dyn Outside,
     config: &Config,
     store: &Store,
     name: &str,
@@ -742,6 +793,7 @@ pub fn examine(
 ) -> Result<exam::Marks> {
     let _lock = store.lock()?;
     let mut crew = Crew {
+        outside,
         config,
         store,
         turns: &Turns::new(config),

@@ -1,9 +1,43 @@
+use std::path::Path;
+
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
-use super::{DAY, Limit, LimitKind};
+use super::{Cli, output, with_model};
+use crate::config::Agent;
+use crate::sandbox::Access;
+use crate::usage::{DAY, Limit, LimitKind, Reading};
 
 pub const ARGS: &[&str] = &["--output-format", "json", "-p", "/usage"];
+
+/// Antigravity quits when it wants something nobody is there to allow.
+const READ_PERMISSIONS: &str = r#"{"permissions":{"allow":["command(cat)","command(grep)","command(head)","command(ls)","command(tail)","command(wc)","read_file(/work)"]}}"#;
+const READ_ADVICE: &str = "Use your file tools instead of shell commands. The only commands that \
+                           work here are cat, grep, head, ls, tail and wc.\n";
+
+pub struct Antigravity;
+
+impl Cli for Antigravity {
+    fn ask(&self, prompt: &str, _: Access, model: Option<&str>) -> Vec<String> {
+        let args = ["--mode", "accept-edits", "--settings", READ_PERMISSIONS];
+        let mut args = with_model(args.map(String::from).to_vec(), model);
+        args.extend(["-p".into(), format!("{prompt}{READ_ADVICE}")]);
+        args
+    }
+
+    fn probe(&self) -> &'static [&'static str] {
+        ARGS
+    }
+
+    fn usage(&self, binary: &str, workspace: &Path, _: &Agent) -> Result<Reading> {
+        let text = output(binary, workspace, ARGS)?;
+        let limits = parse(&text)?;
+        Ok(Reading {
+            taken_at: jiff::Timestamp::now(),
+            limits,
+        })
+    }
+}
 
 #[derive(Deserialize)]
 struct Output {
@@ -63,6 +97,19 @@ pub fn parse(text: &str) -> Result<Vec<Limit>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::WORK;
+
+    #[test]
+    fn antigravity_may_read_files_only_in_the_project() {
+        let settings: serde_json::Value = serde_json::from_str(READ_PERMISSIONS).unwrap();
+        let allowed = settings["permissions"]["allow"].as_array().unwrap();
+        let reads: Vec<_> = allowed
+            .iter()
+            .filter_map(|rule| rule.as_str())
+            .filter(|rule| rule.starts_with("read_file"))
+            .collect();
+        assert_eq!(reads, [format!("read_file({WORK})")]);
+    }
 
     const SAMPLE: &str = r#"{"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.75,"reset_time":"2026-12-14T02:36:40Z"}]}]}}}"#;
 

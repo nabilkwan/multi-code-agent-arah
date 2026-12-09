@@ -1,10 +1,12 @@
 pub mod agent;
+pub mod agents;
 pub mod checks;
 pub mod config;
 pub mod doctor;
 pub mod exam;
 pub mod exec;
 pub mod inspect;
+pub mod outside;
 pub mod parallel;
 pub mod plan;
 pub mod prompts;

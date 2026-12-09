@@ -31,7 +31,7 @@ The agent that writes a task's change.
 An agent that approves or rejects another agent's change.
 
 **Judge**:
-A high-level agent that settles a dispute between an author and a reviewer.
+A high-level agent from another family than the author that settles a dispute between the author and a reviewer.
 
 **Approval**:
 The statement that an exact change may become part of the result, and who stands behind it.

@@ -1,11 +1,48 @@
+use std::path::Path;
+
 use anyhow::{Context, Result, ensure};
 use jiff::civil::{Date, DateTime};
 use jiff::{SignedDuration, Timestamp, ToSpan};
 use serde::Deserialize;
 
-use super::{DAY, Limit, LimitKind};
+use super::{Cli, output, with_model};
+use crate::config::Agent;
+use crate::sandbox::Access;
+use crate::usage::{DAY, Limit, LimitKind, Reading};
 
 pub const ARGS: &[&str] = &["-p", "/usage", "--output-format", "json"];
+
+pub struct Claude;
+
+impl Cli for Claude {
+    fn ask(&self, prompt: &str, access: Access, model: Option<&str>) -> Vec<String> {
+        let tools = match access {
+            Access::Writable => "Read,Glob,Grep,Edit,Write,Bash",
+            Access::ReadOnly => "Read,Glob,Grep",
+        };
+        let args = [
+            "--no-session-persistence",
+            "--permission-mode",
+            "acceptEdits",
+        ];
+        let mut args: Vec<String> = args.map(String::from).to_vec();
+        args.extend(["--allowedTools".into(), tools.into()]);
+        let mut args = with_model(args, model);
+        args.extend(["-p".into(), prompt.into()]);
+        args
+    }
+
+    fn probe(&self) -> &'static [&'static str] {
+        ARGS
+    }
+
+    fn usage(&self, binary: &str, workspace: &Path, _: &Agent) -> Result<Reading> {
+        let text = output(binary, workspace, ARGS)?;
+        let taken_at = Timestamp::now();
+        let limits = parse(&text, taken_at)?;
+        Ok(Reading { taken_at, limits })
+    }
+}
 
 const WINDOWS: [(&str, &str, i64); 2] = [
     ("Current session: ", "session", 5 * 3600),

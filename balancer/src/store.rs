@@ -2,25 +2,25 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::config::{Agent, Config, ReaderKind};
-use crate::usage::{Reading, antigravity, claude, kiro};
-use crate::{exec, score};
+use crate::config::{Agent, Config};
+use crate::usage::Reading;
+use crate::{agents, score};
 
-const TIMEOUT: Duration = Duration::from_secs(60);
+/// Reads an agent's usage, given its name, its settings and an empty folder.
+pub type Reader = dyn Fn(&str, &Agent, &Path) -> Result<Reading> + Send + Sync;
 
 pub struct Store {
     dir: PathBuf,
     /// Held while usage is read and saved.
     usage: Mutex<()>,
+    reader: Box<Reader>,
 }
 
 #[derive(Default)]
@@ -47,9 +47,14 @@ impl Snapshot {
 
 impl Store {
     pub fn open(dir: PathBuf) -> Result<Self> {
+        Self::with_reader(dir, Box::new(read))
+    }
+
+    pub fn with_reader(dir: PathBuf, reader: Box<Reader>) -> Result<Self> {
         let store = Self {
             dir,
             usage: Mutex::new(()),
+            reader,
         };
         std::fs::create_dir_all(store.workspace())
             .with_context(|| format!("cannot create {}", store.workspace().display()))?;
@@ -135,7 +140,7 @@ impl Store {
                     let cached = saved.get(*name).is_some_and(|r| r.is_usable(now, cache));
                     agent.enabled && wanted(name, cached)
                 })
-                .map(|(name, agent)| (name, scope.spawn(|| read(name, agent, &workspace))))
+                .map(|(name, agent)| (name, scope.spawn(|| (self.reader)(name, agent, &workspace))))
                 .collect();
             jobs.into_iter()
                 .map(|(name, job)| {
@@ -182,23 +187,7 @@ impl Store {
 
 fn read(name: &str, agent: &Agent, workspace: &Path) -> Result<Reading> {
     let binary = agent.binary.as_deref().unwrap_or(name);
-    let output = |args: &[&str]| {
-        let mut command = Command::new(binary);
-        command.args(args).current_dir(workspace);
-        exec::run(command, TIMEOUT)
-    };
-    let text = match agent.reader {
-        ReaderKind::Antigravity => output(antigravity::ARGS)?,
-        ReaderKind::Claude => output(claude::ARGS)?,
-        ReaderKind::Kiro => kiro::read_screen(binary, workspace, TIMEOUT)?,
-    };
-    let taken_at = Timestamp::now();
-    let limits = match agent.reader {
-        ReaderKind::Antigravity => antigravity::parse(&text)?,
-        ReaderKind::Claude => claude::parse(&text, taken_at)?,
-        ReaderKind::Kiro => kiro::parse(&text, agent.bonus_start, taken_at)?,
-    };
-    Ok(Reading { taken_at, limits })
+    agents::of(agent.reader).usage(binary, workspace, agent)
 }
 
 fn load<T: DeserializeOwned>(path: &Path) -> Result<T> {

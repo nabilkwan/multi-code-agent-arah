@@ -370,14 +370,21 @@ impl Case {
         Ok(())
     }
 
+    /// A judge is highly skilled, from another model family than the author, and not one of this
+    /// change's reviewers. Siding with the author can set aside the only independent reviewer.
+    pub fn may_judge(&self, judge: &Person) -> bool {
+        judge.level == Level::High
+            && judge.is_independent_of(&self.author)
+            && self.reviewers.iter().all(|r| r.name != judge.name)
+    }
+
     /// A strong third agent settles a dispute.
     pub fn judge(&mut self, judge: &Person, uphold: bool, reason: &str) -> Result<()> {
         ensure!(self.status == Status::Judge, "there is no dispute");
-        ensure!(judge.level == Level::High, "a judge must be highly skilled");
-        ensure!(judge.name != self.author.name, "the author cannot judge");
         ensure!(
-            self.reviewers.iter().all(|r| r.name != judge.name),
-            "a reviewer of this change cannot judge it"
+            self.may_judge(judge),
+            "{} may not judge this change",
+            judge.name
         );
         let mut rejection = self.rejection.take().context("nothing was rejected")?;
         self.history.push(Event::Ruled {
@@ -567,8 +574,16 @@ mod tests {
         assert!(case.dispute("r").is_err());
         case.review("a", "v1", reject()).unwrap();
         case.dispute("r").unwrap();
-        for judge in [mid("c"), high("author"), high("a")] {
-            assert!(case.judge(&judge, false, "r").is_err());
+        let twin = Person {
+            family: Some("author".into()),
+            ..high("twin")
+        };
+        let unknown = Person {
+            family: None,
+            ..high("unknown")
+        };
+        for judge in [mid("c"), high("author"), high("a"), twin, unknown] {
+            assert!(case.judge(&judge, false, "r").is_err(), "{}", judge.name);
         }
         case.judge(&high("c"), false, "r").unwrap();
         assert_eq!(*case.status(), Status::Approved);
