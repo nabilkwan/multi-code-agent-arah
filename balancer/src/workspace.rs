@@ -191,8 +191,9 @@ impl Workspace {
     /// Writes exactly the files of a change (or commit) into a new folder.
     pub fn export(&self, id: &str, to: &Path) -> Result<()> {
         std::fs::create_dir(to)?;
-        let index = self.temp.path().join("export-index");
-        let _ = std::fs::remove_file(&index);
+        // Its own index, so that several exports can run at the same time.
+        let temp = TempDir::new()?;
+        let index = temp.path().join("index");
         let step = |args: &[&str]| {
             run(git()
                 .env("GIT_DIR", self.repository.path().join("git"))

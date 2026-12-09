@@ -117,6 +117,25 @@ esac
         self.temp.path().join(name)
     }
 
+    /// The last run's own record.
+    fn record(&self) -> serde_json::Value {
+        let mut found = files(&self.path("state/runs"));
+        found.retain(|p| p.ends_with("run.json"));
+        found.sort();
+        serde_json::from_str(&fs::read_to_string(found.last().unwrap()).unwrap()).unwrap()
+    }
+
+    /// Git's id for the project's files as they are now.
+    fn content(&self) -> String {
+        let git = |args: &[&str]| {
+            let repo = self.path("repo");
+            let done = Command::new("git").args(args).current_dir(repo).output();
+            String::from_utf8(done.unwrap().stdout).unwrap()
+        };
+        git(&["add", "-A"]);
+        git(&["write-tree"]).trim().to_string()
+    }
+
     fn balancer(&self, args: &[&str]) -> (bool, String) {
         fs::create_dir_all(self.path("config")).unwrap();
         fs::write(self.path("config/config.toml"), &self.config).unwrap();
@@ -191,6 +210,10 @@ impl Result {
         assert!(self.text.contains(why), "{}", self.text);
         assert_eq!(self.status, "", "{}", self.text);
         assert_eq!(self.greeting, "hello\n");
+    }
+
+    fn kept(&self, name: &str) -> bool {
+        self.records.iter().any(|p| p.ends_with(name))
     }
 
     fn asked(&self, job: &str) -> usize {
@@ -367,7 +390,7 @@ fn risk_found_in_the_change_adds_a_reviewer() {
     let writes = "echo 'hello; rm -rf x' > src/a.txt";
     let result = World::new().author(writes).reviewer(YES).run();
     result.stopped("not enough reviewers for High risk (risky file or code)");
-    assert!(result.records.iter().any(|p| p.ends_with("change.patch")));
+    assert!(result.kept("unapproved.patch") && !result.kept("change.patch"));
     let result = World::new()
         .author(writes)
         .reviewer(YES)
@@ -472,4 +495,93 @@ fn a_short_exam_sets_no_level() {
         "{text}"
     );
     assert!(!text.contains("set level"), "{text}");
+}
+
+#[test]
+fn an_approval_names_the_exact_work_and_who_stands_behind_it() {
+    let writes = "case \"$prompt\" in *'was not accepted'*) echo 'hello world' > src/a.txt;; *) echo 'hello bug' > src/a.txt;; esac";
+    let world = World::new().author(writes).reviewer(HONEST);
+    world.run().approved();
+    let record = world.record();
+    assert_eq!(
+        (&record["version"], &record["applied"]),
+        (&1.into(), &true.into())
+    );
+    assert_eq!(record["content"], world.content());
+    let task = &record["tasks"][0];
+    assert_eq!(
+        (&task["author"]["name"], &task["author"]["level"]),
+        (&"ann".into(), &"medium".into())
+    );
+    assert!(task["stopped"].is_null());
+    let approval = &task["approval"];
+    assert_eq!(approval["approved_by"][0]["name"], "rob");
+    assert_eq!(approval["risk"], "normal");
+    assert_eq!(
+        (&approval["change"], &approval["content"]),
+        (&record["content"], &record["content"])
+    );
+    assert_eq!(
+        (&approval["base"], record["base"].as_str().unwrap().len()),
+        (&record["base"], 40)
+    );
+    let events: Vec<_> = task["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(events, ["submitted", "rejected", "submitted", "approved"]);
+    assert_eq!(task["history"][1]["findings"][0]["problem"], "wrong");
+}
+
+#[test]
+fn an_overruled_reviewer_is_not_called_an_approver() {
+    let world = World::new()
+        .author(STUBBORN)
+        .reviewer(NO)
+        .judge("rule false");
+    world.run().approved();
+    let approval = &world.record()["tasks"][0]["approval"];
+    assert_eq!(approval["approved_by"], serde_json::json!([]));
+    assert_eq!(approval["overruled"][0]["reviewer"], "rob");
+    assert_eq!(approval["overruled"][0]["judge"]["name"], "jo");
+}
+
+#[test]
+fn stopped_work_is_never_recorded_as_approved() {
+    let world = World::new().author("echo hello >> src/a.txt").reviewer(NO);
+    let result = world.run();
+    result.stopped("rejected 3 times");
+    assert!(result.kept("unapproved.patch") && !result.kept("change.patch"));
+    let record = world.record();
+    assert!(record["content"].is_null());
+    assert_eq!(record["applied"], false);
+    let task = &record["tasks"][0];
+    assert!(task["approval"].is_null());
+    assert_eq!(task["stopped"], "rejected 3 times");
+
+    let world = World::new().author("echo bye > src/a.txt").reviewer(YES);
+    world.run().stopped("failed the checks");
+    let task = &world.record()["tasks"][0];
+    let why = task["history"][0]["why"].as_str().unwrap();
+    assert!(why.contains("Check \"greeting\" failed"), "{why}");
+}
+
+#[test]
+fn approved_work_is_applied_even_if_the_log_cannot_be_written() {
+    let world = World::new().author(GOOD).reviewer(YES);
+    fs::create_dir_all(world.path("state/runs.jsonl")).unwrap();
+    let result = world.run();
+    result.approved();
+    assert!(result.text.contains("not recorded"), "{}", result.text);
+}
+
+#[test]
+fn someone_from_another_family_must_review() {
+    let mut world = World::new().author(GOOD).reviewer(YES);
+    world.config = world.config.replace("family = \"rob\"", "family = \"ann\"");
+    let result = world.run();
+    result.stopped("no author with enough reviewers");
+    assert_eq!(result.asked("write"), 0);
 }

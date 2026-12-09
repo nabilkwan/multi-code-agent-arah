@@ -690,5 +690,5 @@ fn missing_reviewer_is_explained() {
 
     let pick = env.run(&["pick", "--role", "code"]);
     assert_failure(&pick);
-    assert!(stderr(&pick).contains("no other agent is available to review"));
+    assert!(stderr(&pick).contains("no agent from another model family is available to review"));
 }

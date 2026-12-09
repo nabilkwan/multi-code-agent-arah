@@ -9,7 +9,8 @@ use jiff::Timestamp;
 use crate::config::{Config, Role};
 use crate::inspect;
 use crate::plan::{Plan, Step};
-use crate::run::{Done, Outcome, Team};
+use crate::record::TaskRecord;
+use crate::run::{Done, LogLine, Outcome, Team, warn};
 use crate::score::Selector;
 use crate::store::{Snapshot, Store};
 
@@ -33,6 +34,7 @@ pub fn run(config: &Config, store: &Store, plan: &Plan, repo: &Path, authors: us
     println!("{count} tasks, up to {authors} at once");
 
     let mut states: Vec<State> = plan.steps.iter().map(|_| State::Waiting).collect();
+    let mut records: Vec<Option<TaskRecord>> = plan.steps.iter().map(|_| None).collect();
     let mut look_at = Vec::new();
     let mut calls = 0;
     std::thread::scope(|scope| -> Result<()> {
@@ -77,7 +79,8 @@ pub fn run(config: &Config, store: &Store, plan: &Plan, repo: &Path, authors: us
                     calls += done.calls;
                     // Agents work side by side, so credits cannot be told apart by task.
                     let none = Snapshot::default();
-                    warn(team.record(&step.task.title, &done, &none, &none));
+                    warn(team.log(&done.log_line(&none, &none)));
+                    records[i] = Some(done.record);
                     match done.outcome {
                         Outcome::Approved(items) => {
                             look_at
@@ -97,19 +100,36 @@ pub fn run(config: &Config, store: &Store, plan: &Plan, repo: &Path, authors: us
     })?;
 
     let approved = states.iter().filter(|s| **s == State::Approved).count();
-    let total = Done {
-        started,
-        author: String::new(),
-        reviewers: Vec::new(),
-        calls,
-        outcome: if approved == count {
-            Outcome::Approved(Vec::new())
-        } else {
-            Outcome::Stopped(format!("{approved} of {count} tasks approved"))
-        },
+    let outcome = if approved == count {
+        "approved".to_string()
+    } else {
+        format!("{approved} of {count} tasks approved")
     };
     let after = store.snapshot(config, true)?;
-    warn(team.record(&format!("Plan of {count} tasks"), &total, &before, &after));
+    warn(team.log(&LogLine {
+        started,
+        ended: Timestamp::now(),
+        task: &format!("Plan of {count} tasks"),
+        author: "",
+        reviewers: &[],
+        outcome: &outcome,
+        calls,
+        before: before.remaining(),
+        after: after.remaining(),
+    }));
+    let records: Vec<TaskRecord> = plan
+        .steps
+        .iter()
+        .zip(&states)
+        .zip(records)
+        .map(|((step, state), record)| {
+            let why = match state {
+                State::Stopped(why) => why,
+                _ => "",
+            };
+            record.unwrap_or_else(|| TaskRecord::stopped(&step.id, &step.task.title, why))
+        })
+        .collect();
 
     println!();
     for (step, state) in plan.steps.iter().zip(&states) {
@@ -119,11 +139,11 @@ pub fn run(config: &Config, store: &Store, plan: &Plan, repo: &Path, authors: us
         }
     }
     println!("Details: {}", team.folder.display());
+    for item in look_at {
+        println!("CHECK  {item}");
+    }
+    team.finish(repo, started, &records)?;
     if team.has_changes() {
-        for item in look_at {
-            println!("CHECK  {item}");
-        }
-        team.apply(repo)?;
         println!("The approved work is in your project, uncommitted, for you to review.");
     } else {
         println!("Your project was not changed.");
@@ -137,15 +157,8 @@ pub fn run(config: &Config, store: &Store, plan: &Plan, repo: &Path, authors: us
 }
 
 fn work(team: &Team, step: &Step, snapshot: &Snapshot, author: &str) -> Result<Done> {
-    let label = format!("[{}] ", step.id);
     let folder = team.folder.join(&step.id);
-    team.work(&step.task, label, folder, snapshot, Some(author))
-}
-
-fn warn(result: Result<()>) {
-    if let Err(e) = result {
-        eprintln!("warning: not recorded: {e:#}");
-    }
+    team.work(&step.task, Some(&step.id), folder, snapshot, Some(author))
 }
 
 fn running(states: &[State]) -> impl Iterator<Item = &String> {

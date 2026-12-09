@@ -318,3 +318,36 @@ fn an_agent_does_one_thing_at_a_time() {
         assert!(list.windows(2).all(|w| w[0].1 <= w[1].0), "{agent}: {text}");
     }
 }
+
+#[test]
+fn a_plan_records_every_task() {
+    let world = world();
+    let plan = Plan::new()
+        .task("bad", "src/b.txt", "DO: echo x > src/other.txt", "")
+        .task(
+            "next",
+            "src/d.txt",
+            "DO: echo 2 > src/d.txt",
+            "needs = [\"bad\"]",
+        )
+        .task("one", "src/c.txt", "DO: echo 3 > src/c.txt", "")
+        .task("two", "src/e.txt", "DO: echo 4 > src/e.txt", "");
+    let (ok, text) = plan.run(&world, &[]);
+    assert!(!ok, "{text}");
+    let record = world.record();
+    assert_eq!(record["applied"], true);
+    assert_eq!(record["content"], world.content());
+    let tasks = record["tasks"].as_array().unwrap();
+    let ids: Vec<_> = tasks.iter().map(|t| t["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["bad", "next", "one", "two"]);
+    assert_eq!(tasks[0]["stopped"], "failed the checks 3 times");
+    assert_eq!(tasks[1]["stopped"], "needs bad, which stopped");
+    let mut landed = Vec::new();
+    for task in &tasks[2..] {
+        assert!(task["stopped"].is_null(), "{task}");
+        let by = &task["approval"]["approved_by"][0]["name"];
+        assert!(by.is_string() && *by != task["author"]["name"], "{task}");
+        landed.push(&task["approval"]["content"]);
+    }
+    assert!(landed.contains(&&record["content"]));
+}

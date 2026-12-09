@@ -384,7 +384,7 @@ fn pick(
                 Risk::High => bail!(
                     "high risk needs two reviewers, and a high skill level in one of them or the author"
                 ),
-                _ => bail!("no other agent is available to review the code"),
+                _ => bail!("no agent from another model family is available to review the code"),
             }
         }
         let reset = snapshot

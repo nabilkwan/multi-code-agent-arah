@@ -137,13 +137,14 @@ impl Selector<'_> {
         list
     }
 
+    /// At least one reviewer is from a different family than the author.
     /// A high-risk change needs two reviewers, at least one of them highly skilled. If the author is
     /// the only highly skilled agent available, the two best others review.
     pub fn reviewers(&self, author: &str) -> Option<Vec<Candidate>> {
         let mut ranked = self.rank(Role::Review, Some(author));
         if self.risk != Risk::High {
             ranked.truncate(1);
-            return (!ranked.is_empty()).then_some(ranked);
+            return ranked.iter().any(|c| c.independent).then_some(ranked);
         }
         let lead = match ranked.iter().position(|c| c.level == Level::High) {
             Some(lead) => lead,
@@ -155,7 +156,7 @@ impl Selector<'_> {
         }
         let lead = ranked.remove(lead);
         let second = ranked.into_iter().next()?;
-        Some(vec![lead, second])
+        (lead.independent || second.independent).then(|| vec![lead, second])
     }
 
     pub fn pick(&self, role: Role, author: Option<&str>) -> Option<Pick> {
@@ -289,7 +290,7 @@ mod tests {
         let agents = [("a", "x", 0.14, 0.1)];
         assert_eq!(picked(&agents, Role::Plan, None), None);
         assert_eq!(
-            picked(&agents, Role::Review, Some("gone")).as_deref(),
+            picked(&[agents[0], ("b", "y", 0.5, 0.5)], Role::Review, Some("b")).as_deref(),
             Some("a")
         );
         assert_eq!(picked(&agents, Role::Fix, Some("a")).as_deref(), Some("a"));
@@ -315,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn reviewer_from_another_family_is_preferred() {
+    fn a_reviewer_from_another_family_is_required() {
         let agents = [
             ("a", "x", 1.0, 1.0),
             ("same", "x", 1.0, 0.1),
@@ -326,8 +327,17 @@ mod tests {
             picked(&agents, Role::Review, Some("a")).as_deref(),
             Some("other")
         );
-        let fallback = select(&agents[..2], |s| s.pick(Role::Review, Some("a")).unwrap());
-        assert!(!fallback.agents[0].independent);
+        assert_eq!(picked(&agents[..3], Role::Review, Some("a")), None);
+        assert_eq!(picked(&agents, Role::Review, Some("unknown")), None);
+
+        let high = |agents| {
+            select(agents, |s| {
+                s.risk = Risk::High;
+                s.pick(Role::Review, Some("a")).map(|p| p.agents.len())
+            })
+        };
+        assert_eq!(high(&agents), Some(2));
+        assert_eq!(high(&agents[..3]), None);
     }
 
     #[test]
@@ -364,18 +374,22 @@ mod tests {
 
     const TEAM: &str = r#"
         [agents.strong]
+        family = "strong"
         reader = "claude"
         level = "high"
         roles = ["plan", "code", "review", "test", "fix"]
         [agents.mid]
+        family = "mid"
         reader = "claude"
         level = "medium"
         roles = ["plan", "code", "review", "test", "fix"]
         [agents.mid2]
+        family = "mid2"
         reader = "claude"
         level = "medium"
         roles = ["plan", "code", "review", "test", "fix"]
         [agents.weak]
+        family = "weak"
         reader = "claude"
         roles = ["plan", "code", "review", "test", "fix"]
     "#;
