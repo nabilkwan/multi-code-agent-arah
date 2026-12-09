@@ -17,10 +17,14 @@ use crate::{exec, score};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Reads an agent's usage, given its name, its settings and an empty folder.
+pub type Reader = dyn Fn(&str, &Agent, &Path) -> Result<Reading> + Send + Sync;
+
 pub struct Store {
     dir: PathBuf,
     /// Held while usage is read and saved.
     usage: Mutex<()>,
+    reader: Box<Reader>,
 }
 
 #[derive(Default)]
@@ -47,9 +51,14 @@ impl Snapshot {
 
 impl Store {
     pub fn open(dir: PathBuf) -> Result<Self> {
+        Self::with_reader(dir, Box::new(read))
+    }
+
+    pub fn with_reader(dir: PathBuf, reader: Box<Reader>) -> Result<Self> {
         let store = Self {
             dir,
             usage: Mutex::new(()),
+            reader,
         };
         std::fs::create_dir_all(store.workspace())
             .with_context(|| format!("cannot create {}", store.workspace().display()))?;
@@ -135,7 +144,7 @@ impl Store {
                     let cached = saved.get(*name).is_some_and(|r| r.is_usable(now, cache));
                     agent.enabled && wanted(name, cached)
                 })
-                .map(|(name, agent)| (name, scope.spawn(|| read(name, agent, &workspace))))
+                .map(|(name, agent)| (name, scope.spawn(|| (self.reader)(name, agent, &workspace))))
                 .collect();
             jobs.into_iter()
                 .map(|(name, job)| {

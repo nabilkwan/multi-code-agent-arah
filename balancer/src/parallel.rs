@@ -8,6 +8,7 @@ use jiff::Timestamp;
 
 use crate::config::{Config, Role};
 use crate::inspect;
+use crate::outside::Outside;
 use crate::plan::{Plan, Step};
 use crate::record::TaskRecord;
 use crate::run::{Done, LogLine, Outcome, Team, warn};
@@ -24,9 +25,16 @@ enum State {
 }
 
 /// Works on a plan with several authors at once. Only approved work reaches the project.
-pub fn run(config: &Config, store: &Store, plan: &Plan, repo: &Path, authors: usize) -> Result<()> {
+pub fn run(
+    outside: &dyn Outside,
+    config: &Config,
+    store: &Store,
+    plan: &Plan,
+    repo: &Path,
+    authors: usize,
+) -> Result<()> {
     let _lock = store.lock()?;
-    let team = Team::new(config, store, repo)?;
+    let team = Team::new(outside, config, store, repo)?;
     let before = store.snapshot(config, true)?;
     before.warn();
     let started = Timestamp::now();

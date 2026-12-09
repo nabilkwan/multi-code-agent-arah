@@ -13,7 +13,8 @@ dir = "balancer"
 command = ["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"]
 
 # tests/sandbox.rs and tests/run.rs start sandboxes of their own, which is not possible inside one.
+# tests/team.rs covers runs without sandboxes.
 [[checks]]
 name = "tests"
 dir = "balancer"
-command = ["cargo", "test", "--locked", "--lib", "--test", "cli", "--test", "workspace"]
+command = ["cargo", "test", "--locked", "--lib", "--test", "cli", "--test", "team", "--test", "workspace"]

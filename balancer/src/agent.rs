@@ -15,17 +15,21 @@ const READ_PERMISSIONS: &str = r#"{"permissions":{"allow":["command(cat)","comma
 const READ_ADVICE: &str = "Use your file tools instead of shell commands. The only commands that \
                            work here are cat, grep, head, ls, tail and wc.\n";
 
+pub struct Request<'a> {
+    pub name: &'a str,
+    pub agent: &'a Agent,
+    pub prompt: &'a str,
+    /// The folder the agent sees.
+    pub tree: &'a Path,
+    pub access: Access,
+    pub tools: &'a [Tool],
+    pub timeout: Duration,
+}
+
 /// Gives an agent a prompt inside the sandbox and returns what it printed.
-pub fn ask(
-    name: &str,
-    agent: &Agent,
-    prompt: &str,
-    tree: &Path,
-    access: Access,
-    tools: &[Tool],
-    timeout: Duration,
-) -> Result<String> {
-    let mut prompt = prompt.to_string();
+pub fn ask(request: &Request) -> Result<String> {
+    let Request { name, agent, .. } = *request;
+    let mut prompt = request.prompt.to_string();
     if agent.reader == ReaderKind::Antigravity {
         prompt += READ_ADVICE;
     }
@@ -36,9 +40,9 @@ pub fn ask(
         .and_then(|f| f.to_str())
         .context("bad agent path")?;
     let sandbox = Sandbox {
-        tree,
-        access,
-        tools,
+        tree: request.tree,
+        access: request.access,
+        tools: request.tools,
         login: Some(Login {
             kind: agent.reader,
             binary: &binary,
@@ -46,13 +50,13 @@ pub fn ask(
     };
     // Some agents only say on stderr why they gave no answer.
     let mut program = vec!["sh", "-c", r#"exec "$@" 2>&1"#, "sh", file];
-    program.extend(arguments(agent, access));
+    program.extend(arguments(agent, request.access));
     if agent.reader == ReaderKind::Kiro {
         program.push(&prompt);
     } else {
         program.extend(["-p", &prompt]);
     }
-    let output = sandbox.run(&program, timeout)?.output;
+    let output = sandbox.run(&program, request.timeout)?.output;
     let answer = text::clean(&String::from_utf8_lossy(&output.stdout));
     ensure!(
         output.success,
