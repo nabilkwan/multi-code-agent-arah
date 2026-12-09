@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod agents;
 pub mod checks;
 pub mod config;
 pub mod doctor;

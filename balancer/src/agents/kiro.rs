@@ -9,12 +9,41 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, ToSpan};
 
-use super::{DAY, Limit, LimitKind};
+use super::{Cli, USAGE_TIMEOUT, with_model};
+use crate::config::Agent;
 use crate::exec;
+use crate::sandbox::Access;
+use crate::usage::{DAY, Limit, LimitKind, Reading};
 
 const READY: &str = "ask a question or describe a task";
 const TRUST: &str = "Trust this workspace?";
 const DEFAULT_BONUS_WINDOW: i64 = 30 * DAY;
+
+pub struct Kiro;
+
+impl Cli for Kiro {
+    fn ask(&self, prompt: &str, access: Access, model: Option<&str>) -> Vec<String> {
+        let tools = match access {
+            Access::Writable => "--trust-tools=fs_read,fs_write,grep,glob,execute_bash",
+            Access::ReadOnly => "--trust-tools=fs_read,grep,glob",
+        };
+        let args = vec!["chat".into(), "--no-interactive".into(), tools.into()];
+        let mut args = with_model(args, model);
+        args.push(prompt.into());
+        args
+    }
+
+    fn probe(&self) -> &'static [&'static str] {
+        &["chat", "--list-models"]
+    }
+
+    fn usage(&self, binary: &str, workspace: &Path, agent: &Agent) -> Result<Reading> {
+        let screen = read_screen(binary, workspace, USAGE_TIMEOUT)?;
+        let taken_at = Timestamp::now();
+        let limits = parse(&screen, agent.bonus_start, taken_at)?;
+        Ok(Reading { taken_at, limits })
+    }
+}
 
 /// Kiro only shows usage on its interactive screen, so this opens one in a private tmux server.
 pub fn read_screen(binary: &str, workspace: &Path, timeout: Duration) -> Result<String> {

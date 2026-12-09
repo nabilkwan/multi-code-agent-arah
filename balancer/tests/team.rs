@@ -385,6 +385,15 @@ fn without_a_strong_judge_the_user_decides() {
 }
 
 #[test]
+fn a_judge_from_the_authors_family_is_not_asked() {
+    let mut world = World::new().author(STUBBORN).reviewer(NO).judge(FOR_AUTHOR);
+    world.config = world.config.replace("family = \"jo\"", "family = \"ann\"");
+    let ended = world.run();
+    ended.stopped("needs your decision");
+    assert_eq!(ended.count("judge"), 0);
+}
+
+#[test]
 fn a_judge_that_says_nothing_decides_nothing() {
     let world = World::new().author(STUBBORN).reviewer(NO);
     world
@@ -551,6 +560,23 @@ fn an_approval_names_the_exact_work_and_who_stands_behind_it() {
         .collect();
     assert_eq!(events, ["submitted", "rejected", "submitted", "approved"]);
     assert_eq!(history[1]["findings"][0]["problem"], "wrong");
+}
+
+#[test]
+fn findings_are_repeated_only_when_the_author_did_not_just_see_them() {
+    let write: Act = |c| {
+        let repeated = c.prompt.contains("findings still apply");
+        match c.read("src/a.txt").as_str() {
+            "hello bug\n" if repeated => bail!("findings given twice"),
+            "hello bug\n" => c.put("src/a.txt", "bye\n"),
+            "bye\n" if !repeated => bail!("findings forgotten after the checks failed"),
+            "bye\n" => GOOD(c),
+            _ => c.put("src/a.txt", "hello bug\n"),
+        }
+    };
+    let ended = World::new().author(write).reviewer(HONEST).run();
+    ended.approved();
+    assert_eq!(ended.count("write"), 3);
 }
 
 #[test]

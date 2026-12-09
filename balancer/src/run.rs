@@ -536,7 +536,7 @@ impl Runner<'_> {
     }
 
     fn work(&mut self, case: &mut Case) -> Result<Outcome> {
-        let mut feedback = String::new();
+        let mut feedback = Feedback::None;
         let mut dispute = String::new();
         let mut failures = 0;
         let mut look_at = Vec::new();
@@ -560,11 +560,12 @@ impl Runner<'_> {
                     let review = review.with_context(|| format!("{name} gave no usable review"))?;
                     self.crew.say(&format!("  {name}: {:?}", review.verdict));
                     if review.verdict == Verdict::Reject {
-                        feedback = format!(
+                        let text = format!(
                             "A reviewer rejected it:\n{}",
                             prompts::findings(&review.findings)
                         );
-                        self.crew.say(&feedback);
+                        self.crew.say(&text);
+                        feedback = Feedback::Rejected(text);
                     }
                     case.review(name, &changes.id, review)?;
                 }
@@ -588,18 +589,18 @@ impl Runner<'_> {
                     let why = format!("failed the checks {MAX_FAILURES} times");
                     return Ok(Outcome::Stopped(why));
                 }
-                feedback = why;
+                feedback = Feedback::Failed(why);
             }
         }
     }
 
     /// The author's turn, followed by the checks that no AI can overrule.
-    fn write(&mut self, case: &mut Case, feedback: &str) -> Result<Written> {
+    fn write(&mut self, case: &mut Case, feedback: &Feedback) -> Result<Written> {
         let id = text::secret_id()?;
         let may_dispute = case.may_dispute();
         // After a failed check, the rejection before it still has to be dealt with.
-        let mut notes = feedback.to_string();
-        if !case.findings().is_empty() && !feedback.starts_with("A reviewer") {
+        let mut notes = feedback.text().to_string();
+        if !case.findings().is_empty() && !matches!(feedback, Feedback::Rejected(_)) {
             notes += "\nThe reviewer's findings still apply:\n";
             notes += &prompts::findings(case.findings());
         }
@@ -708,7 +709,7 @@ impl Runner<'_> {
             .selector(Risk::Normal)
             .rank(Role::Review, Some(&self.author))
             .into_iter()
-            .find(|c| c.level == Level::High && !case.is_reviewer(&c.name));
+            .find(|c| self.person(&c.name).is_ok_and(|p| case.may_judge(&p)));
         let Some(judge) = judge else {
             return case.no_judge();
         };
@@ -727,6 +728,22 @@ impl Runner<'_> {
             .say(&format!("  {} sides with the {side}", judge.name));
         let judge = self.person(&judge.name)?;
         case.judge(&judge, ruling.uphold, &text::clean(&ruling.reason))
+    }
+}
+
+/// What the author is told before writing again.
+enum Feedback {
+    None,
+    Rejected(String),
+    Failed(String),
+}
+
+impl Feedback {
+    fn text(&self) -> &str {
+        match self {
+            Self::None => "",
+            Self::Rejected(text) | Self::Failed(text) => text,
+        }
     }
 }
 
