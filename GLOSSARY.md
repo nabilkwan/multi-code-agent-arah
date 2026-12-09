@@ -1,0 +1,46 @@
+# Multi-code-agent-arah
+
+The balancer shares coding tasks between AI agents and lets only reviewed work reach the user's project.
+
+## Language
+
+**Agent**:
+A coding tool the balancer can start, such as Claude, Antigravity or Kiro.
+_Avoid_: model, bot
+
+**Family**:
+The maker of the model an agent uses. Two agents from different families are independent.
+_Avoid_: vendor, provider
+
+**Level**:
+How far an agent is trusted: low, medium or high. A new agent starts at low until it passes the exam.
+_Avoid_: rank, score
+
+**Task**:
+One piece of work with a goal, criteria and the files it may change.
+_Avoid_: job, ticket
+
+**Run**:
+One use of the balancer to do a task or a plan of several tasks.
+_Avoid_: session
+
+**Author**:
+The agent that writes a task's change.
+
+**Reviewer**:
+An agent that approves or rejects another agent's change.
+
+**Judge**:
+A high-level agent that settles a dispute between an author and a reviewer.
+
+**Approval**:
+The statement that an exact change may become part of the result, and who stands behind it.
+_Avoid_: sign-off
+
+**Landed**:
+Said of an approved change that has become part of the run's result.
+_Avoid_: merged
+
+**Run record**:
+The account of a run: who wrote, approved, rejected or judged each task, and why any of them stopped.
+_Avoid_: log, report

@@ -207,7 +207,7 @@ fn load<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 /// Writes through a temporary file, so a crash never leaves half a file.
-fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::write(&temp, serde_json::to_string_pretty(value)?)?;
     std::fs::rename(&temp, path)?;

@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, Level, Risk, Role};
 use crate::prompts::PATCH_FILE;
+use crate::record::{self, Landed, RunRecord, TaskRecord};
 use crate::review::{Case, Person, Review, Status, Verdict};
 use crate::sandbox::{Access, Tool};
 use crate::score::Selector;
-use crate::store::{Snapshot, Store};
+use crate::store::{self, Snapshot, Store};
 use crate::task::{PROJECT_FILE, Project, Task};
 use crate::temp::TempDir;
 use crate::text;
@@ -26,8 +27,10 @@ use crate::{agent, checks, doctor, exam, inspect, prompts};
 const MAX_FAILURES: u32 = 3;
 /// Characters of feedback an author gets.
 const MAX_NOTES: usize = 20_000;
-/// The approved change, or the last one handed in.
+/// The approved change.
 const PATCH: &str = "change.patch";
+/// The last change of a task that stopped.
+const UNAPPROVED: &str = "unapproved.patch";
 /// A last resort against an endless loop.
 const MAX_CALLS: u32 = 20;
 
@@ -37,18 +40,19 @@ pub enum Outcome {
     Stopped(String),
 }
 
+/// A line in the log of all runs.
 #[derive(Serialize)]
-struct Record<'a> {
-    started: Timestamp,
-    ended: Timestamp,
-    task: &'a str,
-    author: &'a str,
-    reviewers: Vec<&'a str>,
-    outcome: &'a str,
-    calls: u32,
+pub struct LogLine<'a> {
+    pub started: Timestamp,
+    pub ended: Timestamp,
+    pub task: &'a str,
+    pub author: &'a str,
+    pub reviewers: &'a [String],
+    pub outcome: &'a str,
+    pub calls: u32,
     /// Share of credits left before and after, from 0 to 1.
-    before: BTreeMap<String, f64>,
-    after: BTreeMap<String, f64>,
+    pub before: BTreeMap<String, f64>,
+    pub after: BTreeMap<String, f64>,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +63,8 @@ struct Dispute {
 #[derive(Deserialize)]
 struct Ruling {
     uphold: bool,
+    #[serde(default)]
+    reason: String,
 }
 
 /// Lets each agent do one thing at a time.
@@ -187,10 +193,37 @@ pub struct Team<'a> {
 
 pub struct Done {
     pub started: Timestamp,
-    pub author: String,
+    /// Those who gave a verdict.
     pub reviewers: Vec<String>,
     pub calls: u32,
     pub outcome: Outcome,
+    pub record: TaskRecord,
+}
+
+impl Done {
+    pub fn log_line(&self, before: &Snapshot, after: &Snapshot) -> LogLine<'_> {
+        LogLine {
+            started: self.started,
+            ended: Timestamp::now(),
+            task: &self.record.title,
+            author: self.record.author.as_ref().map_or("", |a| &a.name),
+            reviewers: &self.reviewers,
+            outcome: match &self.outcome {
+                Outcome::Approved(_) => "approved",
+                Outcome::Stopped(why) => why,
+            },
+            calls: self.calls,
+            before: before.remaining(),
+            after: after.remaining(),
+        }
+    }
+}
+
+/// For records that must not stand in the way of approved work.
+pub fn warn(result: Result<()>) {
+    if let Err(e) = result {
+        eprintln!("warning: not recorded: {e:#}");
+    }
 }
 
 impl<'a> Team<'a> {
@@ -215,7 +248,7 @@ impl<'a> Team<'a> {
     pub fn work(
         &self,
         task: &Task,
-        label: String,
+        id: Option<&str>,
         folder: PathBuf,
         snapshot: &Snapshot,
         author: Option<&str>,
@@ -231,7 +264,7 @@ impl<'a> Team<'a> {
                 turns: &self.turns,
                 folder,
                 tools: &self.project.tools,
-                label,
+                label: id.map_or(String::new(), |id| format!("[{id}] ")),
                 calls: 0,
             },
             task,
@@ -241,21 +274,48 @@ impl<'a> Team<'a> {
             author: String::new(),
             reviewers: Vec::new(),
             change: None,
+            landed: None,
         };
         runner.crew.say(&format!("Task: {}", task.title));
-        let outcome = match runner.start(author).and_then(|()| runner.work()) {
-            Ok(outcome) => outcome,
-            Err(e) => Outcome::Stopped(format!("{e:#}")),
-        };
+        let mut case = None;
+        let result = runner.start(author).and_then(|author| {
+            let case = case.insert(Case::new(author));
+            runner.work(case)
+        });
+        let outcome = result.unwrap_or_else(|e| Outcome::Stopped(format!("{e:#}")));
+
+        let approved = matches!(outcome, Outcome::Approved(_));
         if let Some(changes) = &runner.change {
-            let patch = runner.workspace.patch(&changes.id)?;
-            std::fs::write(runner.crew.folder.join(PATCH), patch)?;
+            let name = if approved { PATCH } else { UNAPPROVED };
+            let path = runner.crew.folder.join(name);
+            let patch = runner.workspace.patch(&changes.id);
+            warn(patch.and_then(|patch| Ok(std::fs::write(path, patch)?)));
         }
+        let approval = case.as_ref().and_then(Case::approval);
+        let landed = match (&outcome, approval, runner.landed) {
+            (Outcome::Approved(concerns), Some(approval), Some((base, content))) => Some(Landed {
+                approval,
+                base,
+                content,
+                concerns: concerns.clone(),
+            }),
+            _ => None,
+        };
         Ok(Done {
             started,
-            author: runner.author,
-            reviewers: runner.reviewers,
+            reviewers: case.as_ref().map_or(Vec::new(), Case::voices),
             calls: runner.crew.calls,
+            record: TaskRecord {
+                id: id.map(String::from),
+                title: task.title.clone(),
+                author: case.as_ref().map(|c| c.author().clone()),
+                approval: landed,
+                stopped: match &outcome {
+                    Outcome::Approved(_) => None,
+                    Outcome::Stopped(why) => Some(why.clone()),
+                },
+                history: case.map_or(Vec::new(), |c| c.history().to_vec()),
+            },
             outcome,
         })
     }
@@ -285,7 +345,7 @@ impl<'a> Team<'a> {
     }
 
     /// Puts all approved changes into the user's project, unless it changed in the meantime.
-    pub fn apply(&self, repo: &Path) -> Result<()> {
+    fn apply(&self, repo: &Path) -> Result<()> {
         let patch = self.folder.join(PATCH);
         let keep = || format!("approved, but not applied; it is in {}", patch.display());
         let top = user_git(repo, &["rev-parse", "--show-toplevel"])?;
@@ -301,33 +361,45 @@ impl<'a> Team<'a> {
         Ok(())
     }
 
-    pub fn record(
-        &self,
-        title: &str,
-        done: &Done,
-        before: &Snapshot,
-        after: &Snapshot,
-    ) -> Result<()> {
-        let names: Vec<&str> = std::iter::once(&done.author)
-            .chain(&done.reviewers)
-            .map(String::as_str)
+    /// Adds to the log of all runs.
+    pub fn log(&self, line: &LogLine) -> Result<()> {
+        let names: Vec<&str> = std::iter::once(line.author)
+            .chain(line.reviewers.iter().map(String::as_str))
             .filter(|n| !n.is_empty())
             .collect();
         self.store.record_picks(&names)?;
-        self.store.log(&Record {
-            started: done.started,
+        self.store.log(line)
+    }
+
+    /// Records who did what, and puts approved work into the user's project.
+    pub fn finish(&self, repo: &Path, started: Timestamp, tasks: &[TaskRecord]) -> Result<()> {
+        let changed = self.has_changes();
+        warn(self.save_record(repo, started, tasks, false));
+        if changed {
+            self.apply(repo)?;
+            warn(self.save_record(repo, started, tasks, true));
+        }
+        Ok(())
+    }
+
+    fn save_record(
+        &self,
+        repo: &Path,
+        started: Timestamp,
+        tasks: &[TaskRecord],
+        applied: bool,
+    ) -> Result<()> {
+        let record = RunRecord {
+            version: record::VERSION,
+            started,
             ended: Timestamp::now(),
-            task: title,
-            author: &done.author,
-            reviewers: done.reviewers.iter().map(String::as_str).collect(),
-            outcome: match &done.outcome {
-                Outcome::Approved(_) => "approved",
-                Outcome::Stopped(why) => why,
-            },
-            calls: done.calls,
-            before: before.remaining(),
-            after: after.remaining(),
-        })
+            project: repo.canonicalize()?,
+            base: self.root.base(),
+            content: self.has_changes().then(|| lock(&self.head).clone()),
+            applied,
+            tasks,
+        };
+        store::save(&self.folder.join(record::FILE), &record)
     }
 }
 
@@ -343,20 +415,19 @@ pub fn run(
     let snapshot = store.snapshot(config, true)?;
     snapshot.warn();
     let folder = team.folder.clone();
-    let done = team.work(task, String::new(), folder, &snapshot, author)?;
-    team.record(
-        &task.title,
-        &done,
-        &snapshot,
-        &store.snapshot(config, true)?,
-    )?;
+    let started = Timestamp::now();
+    let done = team.work(task, None, folder, &snapshot, author)?;
+    let after = store.snapshot(config, true)?;
+    warn(team.log(&done.log_line(&snapshot, &after)));
     println!("Details: {}", team.folder.display());
+    if let Outcome::Approved(look_at) = &done.outcome {
+        for item in look_at {
+            println!("CHECK  {item}");
+        }
+    }
+    team.finish(repo, started, &[done.record])?;
     match done.outcome {
-        Outcome::Approved(look_at) => {
-            for item in look_at {
-                println!("CHECK  {item}");
-            }
-            team.apply(repo)?;
+        Outcome::Approved(_) => {
             println!("Approved. The change is in your project, uncommitted, for you to review.");
             Ok(())
         }
@@ -374,6 +445,8 @@ struct Runner<'a> {
     author: String,
     reviewers: Vec<String>,
     change: Option<Changes>,
+    /// What the approved change started from and became, once it is part of the result.
+    landed: Option<(String, String)>,
 }
 
 impl Runner<'_> {
@@ -388,7 +461,7 @@ impl Runner<'_> {
     }
 
     /// Picks the author, and proves that everyone involved is locked in.
-    fn start(&mut self, wanted: Option<&str>) -> Result<()> {
+    fn start(&mut self, wanted: Option<&str>) -> Result<Person> {
         let risk = inspect::expected_risk(self.task, &self.team.project)?;
         let selector = self.selector(risk);
         let (author, reviewers) = match wanted {
@@ -421,15 +494,15 @@ impl Runner<'_> {
         }
         self.author = author;
         self.reviewers = reviewers;
-        Ok(())
+        self.person(&self.author)
     }
 
-    fn work(&mut self) -> Result<Outcome> {
-        let author = self.crew.config.agents.get(&self.author);
-        let mut case = Case::new(Person {
-            name: self.author.clone(),
-            level: author.context("unknown author")?.level,
-        });
+    fn person(&self, name: &str) -> Result<Person> {
+        let agent = self.crew.config.agents.get(name);
+        Ok(Person::new(name, agent.context("unknown agent")?))
+    }
+
+    fn work(&mut self, case: &mut Case) -> Result<Outcome> {
         let mut feedback = String::new();
         let mut dispute = String::new();
         let mut failures = 0;
@@ -438,7 +511,7 @@ impl Runner<'_> {
             ensure!(self.crew.calls < MAX_CALLS, "too many steps");
             let mut failed = None;
             match case.status().clone() {
-                Status::Author => match self.write(&mut case, &feedback)? {
+                Status::Author => match self.write(case, &feedback)? {
                     Written::Submitted(concerns) => look_at = concerns,
                     Written::Disputed(reason) => dispute = reason,
                     Written::Failed(why) => failed = Some(why),
@@ -462,7 +535,7 @@ impl Runner<'_> {
                     }
                     case.review(name, &changes.id, review)?;
                 }
-                Status::Judge => self.settle(&mut case, &dispute)?,
+                Status::Judge => self.settle(case, &dispute)?,
                 Status::Stuck(why) => return Ok(Outcome::Stopped(why)),
                 Status::Approved => {
                     let Some(why) = self.land()? else {
@@ -474,6 +547,7 @@ impl Runner<'_> {
             }
             if let Some(why) = failed {
                 let why = text::clean(&why);
+                case.not_accepted(&why);
                 failures += 1;
                 let shown = text::tail(&why, 1000);
                 self.crew.say(&format!("  not accepted:\n{shown}"));
@@ -509,7 +583,7 @@ impl Runner<'_> {
                     let reason = text::clean(&answer.dispute);
                     self.crew
                         .say(&format!("  {} disagrees: {reason}", self.author));
-                    case.dispute()?;
+                    case.dispute(&reason)?;
                     Written::Disputed(reason)
                 }
                 _ => Written::Failed("This exact change was already rejected.".into()),
@@ -535,7 +609,9 @@ impl Runner<'_> {
             .reviewers(&self.author)
             .with_context(|| {
                 let concerns: Vec<String> = report.concerns.iter().cloned().collect();
-                let why = if concerns.is_empty() {
+                let why = if report.risk != Risk::High {
+                    "none from another model family".to_string()
+                } else if concerns.is_empty() {
                     "risky file or code".to_string()
                 } else {
                     concerns.join(", ")
@@ -548,10 +624,7 @@ impl Runner<'_> {
                 self.crew.lock_test(&reviewer.name)?;
                 self.reviewers.push(reviewer.name.clone());
             }
-            people.push(Person {
-                name: reviewer.name,
-                level: reviewer.level,
-            });
+            people.push(self.person(&reviewer.name)?);
         }
         let mut concerns: Vec<String> = report.concerns.into_iter().collect();
         if report.risk == Risk::High && people.iter().all(|p| p.level != Level::High) {
@@ -568,7 +641,8 @@ impl Runner<'_> {
         let change = self.change.as_ref().context("no change")?.id.clone();
         // Nothing was added since the task started, so the checks ran on exactly this.
         if *head == self.workspace.base() {
-            team.set_head(&mut head, change)?;
+            team.set_head(&mut head, change.clone())?;
+            self.landed = Some((self.workspace.base().to_string(), change));
             return Ok(None);
         }
         let Some(merged) = self.workspace.merge(&head, &change)? else {
@@ -584,7 +658,8 @@ impl Runner<'_> {
             .say("  running checks with the other tasks' work...");
         let failed = team.check(&merged)?;
         if failed.is_empty() {
-            team.set_head(&mut head, merged)?;
+            team.set_head(&mut head, merged.clone())?;
+            self.landed = Some((self.workspace.base().to_string(), merged));
             return Ok(None);
         }
         self.change = None;
@@ -617,11 +692,8 @@ impl Runner<'_> {
         let side = if ruling.uphold { "reviewer" } else { "author" };
         self.crew
             .say(&format!("  {} sides with the {side}", judge.name));
-        let judge = Person {
-            name: judge.name,
-            level: judge.level,
-        };
-        case.judge(&judge, ruling.uphold)
+        let judge = self.person(&judge.name)?;
+        case.judge(&judge, ruling.uphold, &text::clean(&ruling.reason))
     }
 }
 

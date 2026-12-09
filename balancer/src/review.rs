@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::config::{Level, Risk};
+use crate::config::{Agent, Level, Risk};
 
 pub const MAX_REJECTIONS: u32 = 3;
 
@@ -14,14 +14,14 @@ pub enum Verdict {
     Reject,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Blocking,
     Minor,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Finding {
     pub severity: Severity,
     pub file: String,
@@ -84,10 +84,76 @@ impl Review {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Person {
     pub name: String,
+    pub family: Option<String>,
+    pub model: Option<String>,
     pub level: Level,
+}
+
+impl Person {
+    pub fn new(name: &str, agent: &Agent) -> Self {
+        Self {
+            name: name.to_string(),
+            family: agent.family.clone(),
+            model: agent.model.clone(),
+            level: agent.level,
+        }
+    }
+
+    /// Both families are known and differ.
+    fn is_independent_of(&self, other: &Self) -> bool {
+        matches!((&self.family, &other.family), (Some(a), Some(b)) if a != b)
+    }
+}
+
+/// Something that happened to a task, in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    Submitted {
+        change: String,
+        risk: Risk,
+        reviewers: Vec<String>,
+    },
+    /// A check or rule that no AI can overrule.
+    NotAccepted {
+        why: String,
+    },
+    Approved {
+        by: String,
+        findings: Vec<Finding>,
+    },
+    Rejected {
+        by: String,
+        findings: Vec<Finding>,
+    },
+    Disputed {
+        reason: String,
+    },
+    Ruled {
+        by: String,
+        upheld: bool,
+        reason: String,
+    },
+}
+
+/// Who stands behind an approved change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Approval {
+    /// Identifies the exact files that were approved.
+    pub change: String,
+    pub risk: Risk,
+    pub approved_by: Vec<Person>,
+    pub overruled: Vec<Overruled>,
+}
+
+/// A rejection that a judge set aside.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Overruled {
+    pub reviewer: String,
+    pub judge: Person,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,7 +178,10 @@ struct Rejection {
 pub struct Case {
     author: Person,
     change: String,
+    risk: Risk,
     reviewers: Vec<Person>,
+    overruled: Vec<Overruled>,
+    history: Vec<Event>,
     approved: BTreeSet<String>,
     rejection: Option<Rejection>,
     rejected_changes: BTreeSet<String>,
@@ -125,13 +194,56 @@ impl Case {
         Self {
             author,
             change: String::new(),
+            risk: Risk::default(),
             reviewers: Vec::new(),
+            overruled: Vec::new(),
+            history: Vec::new(),
             approved: BTreeSet::new(),
             rejection: None,
             rejected_changes: BTreeSet::new(),
             rejections: 0,
             status: Status::Author,
         }
+    }
+
+    pub fn author(&self) -> &Person {
+        &self.author
+    }
+
+    pub fn history(&self) -> &[Event] {
+        &self.history
+    }
+
+    /// Everyone who gave a verdict, once each.
+    pub fn voices(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for event in &self.history {
+            if let Event::Approved { by, .. } | Event::Rejected { by, .. } | Event::Ruled { by, .. } =
+                event
+                && !names.contains(by)
+            {
+                names.push(by.clone());
+            }
+        }
+        names
+    }
+
+    pub fn approval(&self) -> Option<Approval> {
+        let was_overruled = |p: &Person| self.overruled.iter().any(|o| o.reviewer == p.name);
+        let approvers = self.reviewers.iter().filter(|p| !was_overruled(p));
+        (self.status == Status::Approved).then(|| Approval {
+            change: self.change.clone(),
+            risk: self.risk,
+            approved_by: approvers.cloned().collect(),
+            overruled: self.overruled.clone(),
+        })
+    }
+
+    /// Notes that a check or rule turned the author's work down.
+    pub fn not_accepted(&mut self, why: &str) {
+        self.history.push(Event::NotAccepted {
+            why: why.to_string(),
+        });
     }
 
     pub fn status(&self) -> &Status {
@@ -173,6 +285,10 @@ impl Case {
             reviewers.iter().all(|r| r.level >= Level::Medium),
             "a reviewer's skill level is too low"
         );
+        ensure!(
+            reviewers.iter().any(|r| r.is_independent_of(&self.author)),
+            "a change needs a reviewer from a different model family"
+        );
         if risk == Risk::High {
             ensure!(
                 reviewers.len() >= 2,
@@ -183,12 +299,17 @@ impl Case {
                     || reviewers.iter().any(|r| r.level == Level::High),
                 "a high-risk change needs a highly skilled reviewer or author"
             );
-        } else {
-            ensure!(!reviewers.is_empty(), "a change needs a reviewer");
         }
+        self.history.push(Event::Submitted {
+            change: change.to_string(),
+            risk,
+            reviewers: reviewers.iter().map(|r| r.name.clone()).collect(),
+        });
+        self.risk = risk;
         self.change = change.to_string();
         self.reviewers = reviewers;
         self.approved.clear();
+        self.overruled.clear();
         self.rejection = None;
         self.next_review();
         Ok(())
@@ -208,10 +329,18 @@ impl Case {
         );
         match review.verdict {
             Verdict::Approve => {
+                self.history.push(Event::Approved {
+                    by: by.to_string(),
+                    findings: review.findings,
+                });
                 self.approved.insert(by.to_string());
                 self.next_review();
             }
             Verdict::Reject => {
+                self.history.push(Event::Rejected {
+                    by: by.to_string(),
+                    findings: review.findings.clone(),
+                });
                 self.rejections += 1;
                 self.rejection = Some(Rejection {
                     by: by.to_string(),
@@ -230,16 +359,19 @@ impl Case {
     }
 
     /// The author disagrees with a rejection. Each one can be disputed once.
-    pub fn dispute(&mut self) -> Result<()> {
+    pub fn dispute(&mut self, reason: &str) -> Result<()> {
         ensure!(self.status == Status::Author, "nothing can be disputed now");
         let rejection = self.rejection.as_ref().context("nothing was rejected")?;
         ensure!(!rejection.ruled, "this rejection was already upheld");
+        self.history.push(Event::Disputed {
+            reason: reason.to_string(),
+        });
         self.status = Status::Judge;
         Ok(())
     }
 
     /// A strong third agent settles a dispute.
-    pub fn judge(&mut self, judge: &Person, uphold: bool) -> Result<()> {
+    pub fn judge(&mut self, judge: &Person, uphold: bool, reason: &str) -> Result<()> {
         ensure!(self.status == Status::Judge, "there is no dispute");
         ensure!(judge.level == Level::High, "a judge must be highly skilled");
         ensure!(judge.name != self.author.name, "the author cannot judge");
@@ -248,12 +380,21 @@ impl Case {
             "a reviewer of this change cannot judge it"
         );
         let mut rejection = self.rejection.take().context("nothing was rejected")?;
+        self.history.push(Event::Ruled {
+            by: judge.name.clone(),
+            upheld: uphold,
+            reason: reason.to_string(),
+        });
         if uphold {
             rejection.ruled = true;
             self.rejection = Some(rejection);
             self.status = Status::Author;
         } else {
             self.rejected_changes.remove(&self.change);
+            self.overruled.push(Overruled {
+                reviewer: rejection.by.clone(),
+                judge: judge.clone(),
+            });
             self.approved.insert(rejection.by);
             self.next_review();
         }
@@ -297,6 +438,8 @@ mod tests {
     fn person(name: &str, level: Level) -> Person {
         Person {
             name: name.into(),
+            family: Some(name.into()),
+            model: None,
             level,
         }
     }
@@ -415,19 +558,19 @@ mod tests {
         case.review("a", "v3", reject()).unwrap();
         assert!(matches!(case.status(), Status::Stuck(_)));
         assert!(case.submit("v4", Risk::Normal, vec![mid("a")]).is_err());
-        assert!(case.dispute().is_err());
+        assert!(case.dispute("r").is_err());
     }
 
     #[test]
     fn a_strong_outsider_settles_disputes() {
         let mut case = started(Risk::Normal, vec![mid("a")]);
-        assert!(case.dispute().is_err());
+        assert!(case.dispute("r").is_err());
         case.review("a", "v1", reject()).unwrap();
-        case.dispute().unwrap();
+        case.dispute("r").unwrap();
         for judge in [mid("c"), high("author"), high("a")] {
-            assert!(case.judge(&judge, false).is_err());
+            assert!(case.judge(&judge, false, "r").is_err());
         }
-        case.judge(&high("c"), false).unwrap();
+        case.judge(&high("c"), false, "r").unwrap();
         assert_eq!(*case.status(), Status::Approved);
     }
 
@@ -435,9 +578,9 @@ mod tests {
     fn an_upheld_rejection_must_be_fixed() {
         let mut case = started(Risk::Normal, vec![mid("a")]);
         case.review("a", "v1", reject()).unwrap();
-        case.dispute().unwrap();
-        case.judge(&high("c"), true).unwrap();
-        assert!(case.dispute().is_err());
+        case.dispute("r").unwrap();
+        case.judge(&high("c"), true, "r").unwrap();
+        assert!(case.dispute("r").is_err());
         assert!(case.submit("v1", Risk::Normal, vec![mid("a")]).is_err());
         assert!(case.submit("v2", Risk::Normal, vec![mid("a")]).is_ok());
     }
@@ -446,16 +589,72 @@ mod tests {
     fn overturning_does_not_replace_other_reviewers() {
         let mut case = started(Risk::High, vec![high("a"), mid("b")]);
         case.review("b", "v1", reject()).unwrap();
-        case.dispute().unwrap();
-        case.judge(&high("c"), false).unwrap();
+        case.dispute("r").unwrap();
+        case.judge(&high("c"), false, "r").unwrap();
         assert_eq!(*case.status(), Status::Review(vec!["a".into()]));
+    }
+
+    #[test]
+    fn someone_from_another_family_must_review() {
+        let of = |name: &str, family: Option<&str>| Person {
+            family: family.map(Into::into),
+            ..high(name)
+        };
+        for (author, team, fine) in [
+            (Some("x"), vec![of("a", Some("x"))], false),
+            (Some("x"), vec![of("a", None)], false),
+            (None, vec![of("a", Some("x"))], false),
+            (Some("x"), vec![of("a", Some("y"))], true),
+            (
+                Some("x"),
+                vec![of("a", Some("x")), of("b", Some("y"))],
+                true,
+            ),
+        ] {
+            let risk = if team.len() > 1 {
+                Risk::High
+            } else {
+                Risk::Low
+            };
+            let mut case = Case::new(of("author", author));
+            assert_eq!(case.submit("v1", risk, team).is_ok(), fine);
+        }
+    }
+
+    #[test]
+    fn an_approval_names_only_real_approvers() {
+        let mut case = started(Risk::High, vec![high("a"), mid("b")]);
+        assert_eq!(case.approval(), None);
+        case.review("a", "v1", approve()).unwrap();
+        case.review("b", "v1", reject()).unwrap();
+        case.dispute("r").unwrap();
+        assert_eq!(case.approval(), None);
+        case.judge(&high("c"), false, "r").unwrap();
+        let approval = case.approval().unwrap();
+        assert_eq!(approval.change, "v1");
+        assert_eq!(approval.approved_by, [high("a")]);
+        assert_eq!(approval.overruled[0].reviewer, "b");
+        assert_eq!(approval.overruled[0].judge, high("c"));
+        assert_eq!(case.voices(), ["a", "b", "c"]);
+
+        case.send_back().unwrap();
+        assert_eq!(case.approval(), None);
+        case.submit("v2", Risk::Normal, vec![mid("b")]).unwrap();
+        case.review("b", "v2", approve()).unwrap();
+        let approval = case.approval().unwrap();
+        assert_eq!(
+            (approval.approved_by, approval.risk),
+            (vec![mid("b")], Risk::Normal)
+        );
+        assert!(approval.overruled.is_empty());
+        assert_eq!(case.history().len(), 7);
     }
 
     #[test]
     fn without_a_judge_the_user_decides() {
         let mut case = started(Risk::Normal, vec![mid("a")]);
         case.review("a", "v1", reject()).unwrap();
-        case.dispute().unwrap();
+        case.dispute("r").unwrap();
         case.no_judge().unwrap();
         assert!(matches!(case.status(), Status::Stuck(_)));
     }

@@ -24,7 +24,7 @@ balancer parallel plan.toml                    # several agents write at once (u
 
 If your config is from Phase 1, add a `level` to each agent, as in [config.example.toml](balancer/config.example.toml). Without one an agent counts as low.
 
-`run` and `parallel` never commit. Approved work is left uncommitted in your project; everything else stays out of it. What the agents said is kept in `~/.local/state/balancer`.
+`run` and `parallel` never commit. Approved work is left uncommitted in your project; everything else stays out of it. What the agents said is kept in `~/.local/state/balancer`, with a `run.json` for each run that says who wrote, approved or rejected each task, and why any task stopped.
 
 `parallel` takes a plan with several tasks ([example](docs/plan.example.toml)). Tasks that might share a file take turns, and a task waits until the ones it `needs` are approved. Approved work is combined one task at a time and checked again. If a task stops, finished work is kept and the tasks that need it are skipped. `--authors` sets how many tasks run at once (1 to 4, normally 2).
 
@@ -37,10 +37,10 @@ If your config is from Phase 1, add a `level` to each agent, as in [config.examp
 3. **1 to 4 author agents** work in parallel, each in its own git worktree with its own files.
 4. Every change passes **four review gates**:
    - **Gate 1:** host-run tests, lint, type check and secret scan.
-   - **Gate 2:** a read-only reviewer agent from a different model family than the author.
+   - **Gate 2:** read-only reviewer agents, at least one from a different model family than the author.
    - **Gate 3:** an integrator script that merges approved diffs, runs the full suite and opens a PR.
    - **Gate 4:** GitHub branch protection that requires green CI and a human approval.
 
 It runs in WSL2 on Windows, where the agent CLIs are installed.
 
-See [docs/PLAN.md](docs/PLAN.md) for the full plan: architecture, credit balancer, agent roles, gates, phases and risks.
+[GLOSSARY.md](GLOSSARY.md) explains the words used here. See [docs/PLAN.md](docs/PLAN.md) for the full plan: architecture, credit balancer, agent roles, gates, phases and risks.

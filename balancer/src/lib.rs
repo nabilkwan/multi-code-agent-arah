@@ -9,6 +9,7 @@ pub mod parallel;
 pub mod plan;
 pub mod prompts;
 pub mod proxy;
+pub mod record;
 pub mod review;
 pub mod run;
 pub mod sandbox;

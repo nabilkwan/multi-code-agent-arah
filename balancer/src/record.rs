@@ -1,0 +1,66 @@
+//! What a run leaves behind: who wrote, reviewed and approved what. Other programs read it.
+
+use std::path::PathBuf;
+
+use jiff::Timestamp;
+use serde::Serialize;
+
+use crate::review::{Approval, Event, Person};
+
+/// Its name in the run's folder.
+pub const FILE: &str = "run.json";
+/// Goes up when a reader of the file would have to change.
+pub const VERSION: u32 = 1;
+
+#[derive(Debug, Serialize)]
+pub struct RunRecord<'a> {
+    pub version: u32,
+    pub started: Timestamp,
+    pub ended: Timestamp,
+    pub project: PathBuf,
+    /// The commit the run started from.
+    pub base: &'a str,
+    /// Git's id for the project's files with all approved work, if any.
+    pub content: Option<String>,
+    /// Whether the approved work is in the user's project.
+    pub applied: bool,
+    pub tasks: &'a [TaskRecord],
+}
+
+#[derive(Debug, Serialize)]
+pub struct TaskRecord {
+    pub id: Option<String>,
+    pub title: String,
+    pub author: Option<Person>,
+    /// Only approved work has this.
+    pub approval: Option<Landed>,
+    pub stopped: Option<String>,
+    pub history: Vec<Event>,
+}
+
+/// Approved work that was added to the run's result.
+#[derive(Debug, Serialize)]
+pub struct Landed {
+    #[serde(flatten)]
+    pub approval: Approval,
+    /// Git's id for the files the author started from.
+    pub base: String,
+    /// Git's id for the files after adding this work to other tasks' work.
+    pub content: String,
+    /// What the user should look at closely.
+    pub concerns: Vec<String>,
+}
+
+impl TaskRecord {
+    /// A task that nobody worked on.
+    pub fn stopped(id: &str, title: &str, why: &str) -> Self {
+        Self {
+            id: Some(id.to_string()),
+            title: title.to_string(),
+            author: None,
+            approval: None,
+            stopped: Some(why.to_string()),
+            history: Vec::new(),
+        }
+    }
+}
