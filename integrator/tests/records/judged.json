@@ -1,0 +1,76 @@
+{
+  "applied": true,
+  "base": "215b4f25ce1d7178331e6293fb468ad1be9dd759",
+  "content": "dc98ea2f1752aabcb80c8fbeac965cac0229592b",
+  "ended": "2026-12-09T23:41:16.630703584Z",
+  "project": "/tmp/balancer-51811-1-1796859675628731194/repo",
+  "started": "2026-12-09T23:41:16.0210909Z",
+  "tasks": [
+    {
+      "approval": {
+        "approved_by": [],
+        "base": "215b4f25ce1d7178331e6293fb468ad1be9dd759",
+        "change": "dc98ea2f1752aabcb80c8fbeac965cac0229592b",
+        "concerns": [],
+        "content": "dc98ea2f1752aabcb80c8fbeac965cac0229592b",
+        "overruled": [
+          {
+            "judge": {
+              "family": "jo",
+              "level": "high",
+              "model": null,
+              "name": "jo"
+            },
+            "reviewer": "rob"
+          }
+        ],
+        "risk": "normal"
+      },
+      "author": {
+        "family": "ann",
+        "level": "medium",
+        "model": null,
+        "name": "ann"
+      },
+      "history": [
+        {
+          "change": "dc98ea2f1752aabcb80c8fbeac965cac0229592b",
+          "event": "submitted",
+          "reviewers": [
+            "rob"
+          ],
+          "risk": "normal"
+        },
+        {
+          "by": "rob",
+          "event": "rejected",
+          "findings": [
+            {
+              "actual": "a",
+              "expected": "e",
+              "file": "src/a.txt",
+              "input": "i",
+              "line": 1,
+              "problem": "wrong",
+              "severity": "blocking"
+            }
+          ]
+        },
+        {
+          "event": "disputed",
+          "reason": "it is right"
+        },
+        {
+          "by": "jo",
+          "event": "ruled",
+          "reason": "r",
+          "upheld": false
+        }
+      ],
+      "id": null,
+      "stopped": null,
+      "title": "Greet"
+    }
+  ],
+  "version": 1
+}

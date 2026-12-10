@@ -41,6 +41,10 @@ _Avoid_: sign-off
 Said of an approved change that has become part of the run's result.
 _Avoid_: merged
 
+**Integrator**:
+The program that turns a run's approved work into a pull request, so that a person decides whether it reaches the main branch.
+_Avoid_: merger, bot
+
 **Run record**:
 The account of a run: who wrote, approved, rejected or judged each task, and why any of them stopped.
 _Avoid_: log, report

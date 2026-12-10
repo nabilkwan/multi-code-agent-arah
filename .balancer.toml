@@ -1,6 +1,6 @@
 # The balancer's rules for this project. Only the user changes this file.
 tools = ["rust"]
-high_risk = ["balancer/**"]
+high_risk = ["balancer/**", "integrator/**", ".github/**"]
 
 [[checks]]
 name = "format"
@@ -18,3 +18,18 @@ command = ["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings
 name = "tests"
 dir = "balancer"
 command = ["cargo", "test", "--locked", "--lib", "--test", "cli", "--test", "team", "--test", "workspace"]
+
+[[checks]]
+name = "integrator format"
+dir = "integrator"
+command = ["cargo", "fmt", "--check"]
+
+[[checks]]
+name = "integrator clippy"
+dir = "integrator"
+command = ["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"]
+
+[[checks]]
+name = "integrator tests"
+dir = "integrator"
+command = ["cargo", "test", "--locked"]

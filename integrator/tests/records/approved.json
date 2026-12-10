@@ -1,0 +1,76 @@
+{
+  "applied": true,
+  "base": "215b4f25ce1d7178331e6293fb468ad1be9dd759",
+  "content": "dc98ea2f1752aabcb80c8fbeac965cac0229592b",
+  "ended": "2026-12-09T23:41:16.681677684Z",
+  "project": "/tmp/balancer-51811-0-1796859675624761464/repo",
+  "started": "2026-12-09T23:41:15.969458901Z",
+  "tasks": [
+    {
+      "approval": {
+        "approved_by": [
+          {
+            "family": "rob",
+            "level": "medium",
+            "model": null,
+            "name": "rob"
+          }
+        ],
+        "base": "215b4f25ce1d7178331e6293fb468ad1be9dd759",
+        "change": "dc98ea2f1752aabcb80c8fbeac965cac0229592b",
+        "concerns": [],
+        "content": "dc98ea2f1752aabcb80c8fbeac965cac0229592b",
+        "overruled": [],
+        "risk": "normal"
+      },
+      "author": {
+        "family": "ann",
+        "level": "medium",
+        "model": null,
+        "name": "ann"
+      },
+      "history": [
+        {
+          "change": "0518360811d83920424953a60fbdb62139587a56",
+          "event": "submitted",
+          "reviewers": [
+            "rob"
+          ],
+          "risk": "normal"
+        },
+        {
+          "by": "rob",
+          "event": "rejected",
+          "findings": [
+            {
+              "actual": "a",
+              "expected": "e",
+              "file": "src/a.txt",
+              "input": "i",
+              "line": 1,
+              "problem": "wrong",
+              "severity": "blocking"
+            }
+          ]
+        },
+        {
+          "change": "dc98ea2f1752aabcb80c8fbeac965cac0229592b",
+          "event": "submitted",
+          "reviewers": [
+            "rob"
+          ],
+          "risk": "normal"
+        },
+        {
+          "by": "rob",
+          "event": "approved",
+          "findings": []
+        }
+      ],
+      "id": null,
+      "stopped": null,
+      "title": "Greet"
+    }
+  ],
+  "version": 1
+}
