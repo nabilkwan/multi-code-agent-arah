@@ -2,7 +2,7 @@
 
 A system for running several coding agents in parallel while forcing every change through review before it reaches `main`. A Rust credit balancer shares the work between agents according to the credits each has left. [Arah Agent](https://github.com/Hazqeel09/arah-agent)'s swarm mode is optional, for runs that use a single provider.
 
-**Status:** Phase 3. The balancer can run one task, or several at the same time. Both are tested with real agents.
+**Status:** Phase 4. The balancer can run one task, or several at the same time, and the integrator opens a pull request with the approved work.
 
 ## Use the balancer
 
@@ -29,6 +29,16 @@ If your config is from Phase 1, add a `level` to each agent, as in [config.examp
 `parallel` takes a plan with several tasks ([example](docs/plan.example.toml)). Tasks that might share a file take turns, and a task waits until the ones it `needs` are approved. Approved work is combined one task at a time and checked again. If a task stops, finished work is kept and the tasks that need it are skipped. `--authors` sets how many tasks run at once (1 to 4, normally 2).
 
 `check`, `run` and `parallel` need a committed `.balancer.toml` with the project's checks ([this project's](.balancer.toml)) and a task file ([example](docs/task.example.toml)) or plan. Checks run offline, so run `cargo fetch` after adding a Rust package.
+
+## Open a pull request with approved work
+
+The integrator turns one run into one pull request: a commit with exactly the files the run approved, on top of the commit the run started from, opened by your GitHub App so that you can approve it. It never reads or changes your working folder, never replaces a branch, and cannot merge. Set it up once with [docs/GITHUB.md](docs/GITHUB.md).
+
+```sh
+cargo install --path integrator
+integrator open ~/.local/state/balancer/runs/<run>             # show what it would open
+integrator open ~/.local/state/balancer/runs/<run> --yes       # push the branch and open it
+```
 
 ## How it works
 

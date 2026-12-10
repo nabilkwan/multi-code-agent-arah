@@ -1,0 +1,40 @@
+# Gate 4 requires these checks before anything reaches main. The balancer's sandbox tests need
+# bubblewrap, which GitHub's machines do not allow, so they run on the user's machine only.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  balancer:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: balancer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --lib --test cli --test team --test workspace
+
+  integrator:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: integrator
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
