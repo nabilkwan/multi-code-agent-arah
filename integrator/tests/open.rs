@@ -44,6 +44,8 @@ struct World {
     base: String,
     /// The approved files: the greeting changed.
     approved: String,
+    /// What the balancer saves as change.patch.
+    patch: String,
     record: Value,
 }
 
@@ -76,10 +78,29 @@ impl World {
         git(&repo, &["add", "-A"]);
         git(&repo, &["commit", "-qm", "start"]);
         let base = git(&repo, &["rev-parse", "HEAD"]);
-        fs::write(repo.join("src/a.txt"), "hello world\n").unwrap();
-        git(&repo, &["add", "-A"]);
-        let approved = git(&repo, &["write-tree"]);
-        git(&repo, &["reset", "-q", "--hard"]);
+
+        // Like the balancer, the approved files are made in a store of their own.
+        let store = temp.path().join("store");
+        git(temp.path(), &["clone", "-q", "repo", "store"]);
+        fs::write(store.join("src/a.txt"), "hello world\n").unwrap();
+        fs::write(store.join("src/b.bin"), [0u8, 159, 146, 150]).unwrap();
+        git(&store, &["add", "-A"]);
+        let approved = git(&store, &["write-tree"]);
+        let diff = [
+            "diff",
+            "--binary",
+            "--full-index",
+            "--no-renames",
+            &base,
+            &approved,
+        ];
+        let patch = Command::new("git").args(diff).current_dir(&store).output();
+        let patch = String::from_utf8(patch.unwrap().stdout).unwrap();
+        let in_repo = Command::new("git")
+            .args(["cat-file", "-e", &approved])
+            .current_dir(&repo)
+            .status();
+        assert!(!in_repo.unwrap().success());
 
         let remote = temp.path().join("remote.git");
         git(temp.path(), &["init", "-q", "--bare", "remote.git"]);
@@ -126,6 +147,7 @@ impl World {
             temp,
             base,
             approved,
+            patch,
             record,
         }
     }
@@ -138,6 +160,7 @@ impl World {
         let run = self.temp.path().join("runs/20261210-010000.000");
         fs::create_dir_all(&run).unwrap();
         fs::write(run.join("run.json"), self.record.to_string()).unwrap();
+        fs::write(run.join("change.patch"), &self.patch).unwrap();
         open(&self.fake, &self.repo(), &run, "main", push)
     }
 
@@ -301,16 +324,52 @@ fn records_that_do_not_fit_the_repo_are_refused() {
 
     let mut w = World::new();
     let base = w.base.clone();
-    w.record["base"] = json!(w.approved.clone());
+    let tree = git(&w.repo(), &["rev-parse", "HEAD^{tree}"]);
+    w.record["base"] = json!(tree);
     w.refused("is a tree, not a commit");
     w.record["base"] = json!(base);
 
     let missing = "0123456789abcdef0123456789abcdef01234567";
     w.record["content"] = json!(missing);
     w.record["tasks"][0]["approval"]["content"] = json!(missing);
-    w.refused("is not in");
+    w.refused("not the approved files");
 
     w.record["content"] = json!("HEAD");
     w.record["tasks"][0]["approval"]["content"] = json!("HEAD");
     w.refused("is not a git id");
+}
+
+#[test]
+fn a_patch_that_does_not_give_the_approved_files_is_refused() {
+    let mut w = World::new();
+    w.patch = w.patch.replace("+hello world", "+hello there");
+    w.refused("not the approved files");
+
+    let mut w = World::new();
+    w.patch = w
+        .patch
+        .replace(" hello", " goodbye")
+        .replace("-hello", "-goodbye");
+    w.refused("does not fit its base commit");
+
+    let w = World::new();
+    let run = w.temp.path().join("runs/20261210-010000.000");
+    fs::create_dir_all(&run).unwrap();
+    fs::write(run.join("run.json"), w.record.to_string()).unwrap();
+    let error = open(&w.fake, &w.repo(), &run, "main", true).unwrap_err();
+    assert!(format!("{error:#}").contains("change.patch"), "{error:#}");
+    assert_eq!(w.remote_branches(), "main");
+}
+
+#[test]
+fn it_works_from_a_subfolder_of_the_repo() {
+    let w = World::new();
+    w.open(false).unwrap();
+    let run = w.temp.path().join("runs/20261210-010000.000");
+    // The approved change is all in src/, so git apply would skip it from here.
+    let elsewhere = w.repo().join("docs");
+    fs::create_dir(&elsewhere).unwrap();
+    let opened = open(&w.fake, &elsewhere, &run, "main", false).unwrap();
+    let tree = format!("{}^{{tree}}", opened.commit);
+    assert_eq!(git(&w.repo(), &["rev-parse", &tree]), w.approved);
 }

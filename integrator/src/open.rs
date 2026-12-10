@@ -17,7 +17,8 @@ pub struct Opened {
 }
 
 /// Makes a commit with exactly the files the run approved and, if `push` is set, opens a pull
-/// request with it. Never reads or changes the project's working folder.
+/// request with it. Reads `run.json` and `change.patch` from the run folder. Never reads or
+/// changes the project's working folder.
 pub fn open(forge: &dyn Forge, repo: &Path, run: &Path, base: &str, push: bool) -> Result<Opened> {
     let file = run.join("run.json");
     let text = std::fs::read_to_string(&file)
@@ -25,7 +26,8 @@ pub fn open(forge: &dyn Forge, repo: &Path, run: &Path, base: &str, push: bool) 
     let record = RunRecord::parse(&text)?;
     let content = record.approved_content()?;
     git::ensure_object(repo, &record.base, "commit")?;
-    git::ensure_object(repo, content, "tree")?;
+    // The approved tree lived in the balancer's own store, so it is rebuilt from the patch.
+    git::rebuild(repo, &record.base, &run.join("change.patch"), content)?;
 
     let id = run
         .file_name()
