@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 /// The GitHub App the integrator acts as.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub app_id: u64,
@@ -57,6 +57,19 @@ pub fn default_path() -> Result<PathBuf> {
         None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".config"),
     };
     Ok(base.join("arah-integrator/config.toml"))
+}
+
+/// The balancer's runs, found the way the balancer finds its state folder.
+pub fn balancer_runs() -> Result<PathBuf> {
+    let set = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
+    let state = match (set("BALANCER_STATE_DIR"), set("XDG_STATE_HOME")) {
+        (Some(dir), _) => PathBuf::from(dir),
+        (None, Some(dir)) => PathBuf::from(dir).join("balancer"),
+        (None, None) => {
+            PathBuf::from(set("HOME").context("HOME is not set")?).join(".local/state/balancer")
+        }
+    };
+    Ok(state.join("runs"))
 }
 
 #[cfg(test)]

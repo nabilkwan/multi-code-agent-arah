@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::config::Config;
-use crate::forge::{Forge, Identity, Pull, Remote};
+use crate::forge::{Forge, Identity, Pull, PullRef, Remote, State};
 
 const AGENT: &str = "arah-integrator";
 
@@ -137,7 +137,7 @@ impl Forge for GitHub {
         })
     }
 
-    fn open_pull(&self, pull: &Pull) -> Result<String> {
+    fn open_pull(&self, pull: &Pull) -> Result<PullRef> {
         let path = format!("/repos/{}/{}/pulls", self.owner, self.repo);
         let body = json!({
             "title": pull.title,
@@ -150,13 +150,65 @@ impl Forge for GitHub {
         let url = answer["html_url"]
             .as_str()
             .context("GitHub sent no address")?;
-        Ok(url.to_string())
+        Ok(PullRef {
+            repo: format!("{}/{}", self.owner, self.repo),
+            number: answer["number"].as_u64().context("GitHub sent no number")?,
+            url: url.to_string(),
+        })
+    }
+
+    fn state(&self, number: u64, ours: &str) -> Result<State> {
+        let path = format!("/repos/{}/{}/pulls/{number}", self.owner, self.repo);
+        let pull = self.call("GET", &path, self.token()?, None)?;
+        if pull["merged"].as_bool() == Some(true) {
+            let commits = self.call(
+                "GET",
+                &format!("{path}/commits?per_page=100"),
+                self.token()?,
+                None,
+            )?;
+            let commits = commits.as_array().context("GitHub sent no commits")?;
+            return Ok(merged(commits, ours));
+        }
+        Ok(match pull["state"].as_str() {
+            Some("open") => State::Open,
+            Some("closed") => State::Closed,
+            other => bail!("GitHub sent an unknown state: {other:?}"),
+        })
+    }
+}
+
+/// Merges from the base branch, such as GitHub's "Update branch", add no work of their own.
+fn merged(commits: &[Value], ours: &str) -> State {
+    let added = commits.iter().any(|c| {
+        c["sha"].as_str() != Some(ours) && c["parents"].as_array().is_some_and(|p| p.len() == 1)
+    });
+    if added {
+        State::MergedAfterChanges
+    } else {
+        State::Merged
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_commits_with_work_count_as_changes() {
+        let commit =
+            |sha: &str, parents: usize| json!({"sha": sha, "parents": vec![json!({}); parents]});
+        let ours = commit("a1", 1);
+        assert_eq!(merged(std::slice::from_ref(&ours), "a1"), State::Merged);
+        assert_eq!(
+            merged(&[ours.clone(), commit("b2", 2)], "a1"),
+            State::Merged
+        );
+        assert_eq!(
+            merged(&[ours, commit("c3", 1)], "a1"),
+            State::MergedAfterChanges
+        );
+    }
     use crate::temp::TempDir;
     use jsonwebtoken::{DecodingKey, Validation};
     use std::process::Command;
