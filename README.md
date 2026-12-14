@@ -27,6 +27,8 @@ If your config is from Phase 1, add a `level` to each agent, as in [config.examp
 
 `run` and `parallel` never commit. Approved work is left uncommitted in your project; everything else stays out of it. What the agents said is kept in `~/.local/state/balancer`, with a `run.json` for each run that says who wrote, approved or rejected each task, why any task stopped, and each agent's share of credits before and after the run.
 
+**When an agent fails** (it crashes, times out or runs out of credits), it is left out for the rest of the run. Another author starts the task over from a clean copy, or another reviewer takes over the review under the same rules; the run record notes each takeover. An author you chose with `--author` is not replaced. If the balancer itself is stopped, `run.json` already says which task was going and who was writing it, and `balancer report` counts the run as unfinished.
+
 `parallel` takes a plan with several tasks ([example](docs/plan.example.toml)). Tasks that might share a file take turns, and a task waits until the ones it `needs` are approved. Approved work is combined one task at a time and checked again. If a task stops, finished work is kept and the tasks that need it are skipped. `--authors` sets how many tasks run at once (1 to 4, normally 2).
 
 `check`, `run` and `parallel` need a committed `.balancer.toml` with the project's checks ([this project's](.balancer.toml)) and a task file ([example](docs/task.example.toml)) or plan. Checks run offline, so run `cargo fetch` after adding a Rust package.
@@ -42,7 +44,7 @@ integrator open ~/.local/state/balancer/runs/<run> --yes       # push the branch
 integrator sync                                                # fetch what became of open pull requests
 ```
 
-`open --yes` keeps the pull request's number in the run's folder. `sync` asks GitHub, read-only, whether each one is still open, merged as it was, merged after someone added commits, or closed. `balancer report` then counts the last two as misses for the reviewers who approved the work; it reads only files and never contacts GitHub.
+If the branch was pushed but the pull request failed to open, running `open --yes` again opens it, as long as the branch holds exactly this run's work. `open --yes` keeps the pull request's number in the run's folder. `sync` asks GitHub, read-only, whether each one is still open, merged as it was, merged after someone added commits, or closed. `balancer report` then counts the last two as misses for the reviewers who approved the work; it reads only files and never contacts GitHub.
 
 ## How it works
 

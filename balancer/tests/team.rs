@@ -83,6 +83,11 @@ const STUBBORN: Act = |c| {
     c.put("src/a.txt", "hello world\n")?;
     c.answer(json!({"dispute": "it is right"}))
 };
+/// Leaves half its work behind, then crashes.
+const HALFWAY: Act = |c| {
+    c.put("src/b.txt", "half\n")?;
+    bail!("ran out of credits")
+};
 /// Rejects while the greeting contains "bug".
 const HONEST: Act = |c| {
     if c.read("src/a.txt").contains("bug") {
@@ -663,4 +668,64 @@ fn the_report_counts_approved_work_the_user_changed_as_missed() {
     fs::write(&pull, r#"{"state": "merged_after_changes"}"#).unwrap();
     let rob = &report_of(&world).reviewers["rob"];
     assert_eq!((rob.settled, rob.missed), (1, 1));
+}
+
+#[test]
+fn another_author_takes_over_when_the_author_fails() {
+    let world = World::new()
+        .agent("ann", "medium", 0.9, [HALFWAY, YES, FOR_REVIEWER])
+        .agent("rob", "medium", 0.6, [GOOD, YES, FOR_REVIEWER])
+        .agent("cy", "medium", 0.5, [GOOD, YES, FOR_REVIEWER]);
+    let ended = world.run();
+    ended.approved();
+    let task = &world.record()["tasks"][0];
+    assert_eq!(task["author"]["name"], "rob");
+    assert_eq!(task["history"][0]["event"], "replaced");
+    assert_eq!(task["history"][0]["agent"], "ann");
+    assert_eq!(task["approval"]["approved_by"][0]["name"], "cy");
+}
+
+#[test]
+fn another_reviewer_takes_over_when_a_reviewer_fails() {
+    let world = World::new()
+        .author(GOOD)
+        .agent("rob", "medium", 0.6, [USELESS, USELESS, FOR_REVIEWER])
+        .agent("cy", "medium", 0.5, [USELESS, YES, FOR_REVIEWER]);
+    let ended = world.run();
+    ended.approved();
+    let task = &world.record()["tasks"][0];
+    assert_eq!(task["author"]["name"], "ann");
+    let events: Vec<&str> = task["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(events, ["submitted", "replaced", "approved"]);
+    assert_eq!(task["history"][1]["agent"], "rob");
+    assert_eq!(task["approval"]["approved_by"][0]["name"], "cy");
+}
+
+#[test]
+fn a_failed_agent_with_nobody_to_take_over_stops_the_task() {
+    let world =
+        World::new()
+            .author(GOOD)
+            .agent("rob", "medium", 0.6, [USELESS, USELESS, FOR_REVIEWER]);
+    world.run().stopped("rob");
+}
+
+#[test]
+fn an_author_the_user_chose_is_not_replaced() {
+    let world = World::new()
+        .agent("ann", "medium", 0.9, [HALFWAY, YES, FOR_REVIEWER])
+        .agent("rob", "medium", 0.6, [GOOD, YES, FOR_REVIEWER])
+        .agent("cy", "medium", 0.5, [GOOD, YES, FOR_REVIEWER]);
+    let task = "title = \"Greet\"\ngoal = \"g\"\ncriteria = [\"c\"]\nfiles = [\"src/*.txt\"]\n";
+    let task = Task::parse(task).unwrap();
+    let ended = world.with(|config, store, repo| {
+        run::run(&world.stage, config, store, &task, repo, Some("ann"))
+    });
+    ended.stopped("ran out of credits");
+    assert_eq!(ended.count("write"), 1);
 }

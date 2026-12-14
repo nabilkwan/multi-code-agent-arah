@@ -108,6 +108,28 @@ fn with_remote(repo: &Path, remote: &Remote) -> Command {
     command
 }
 
+/// The commit a branch on the remote points to, if the branch exists.
+pub fn remote_head(repo: &Path, remote: &Remote, branch: &str) -> Result<Option<String>> {
+    let mut command = with_remote(repo, remote);
+    command.args(["ls-remote", &remote.url, &format!("refs/heads/{branch}")]);
+    let found = output(command)?;
+    Ok(found.split_whitespace().next().map(String::from))
+}
+
+/// Whether the commit on the remote holds exactly these files on top of this parent.
+pub fn holds(repo: &Path, remote: &Remote, commit: &str, tree: &str, parent: &str) -> Result<bool> {
+    let mut command = with_remote(repo, remote);
+    command.args(["fetch", "--quiet", "--no-tags", &remote.url, commit]);
+    output(command)?;
+    let mut command = git(repo);
+    command.args([
+        "rev-parse",
+        &format!("{commit}^{{tree}}"),
+        &format!("{commit}^@"),
+    ]);
+    Ok(output(command)? == format!("{tree}\n{parent}"))
+}
+
 /// Pushes the commit to a new branch. Never replaces a branch that exists.
 pub fn push_new(repo: &Path, remote: &Remote, commit: &str, branch: &str) -> Result<()> {
     let target = format!("refs/heads/{branch}");
