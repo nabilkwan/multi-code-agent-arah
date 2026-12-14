@@ -8,13 +8,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::agent::Request;
 use crate::config::{Config, Level, Risk, Role};
 use crate::outside::Outside;
 use crate::prompts::PATCH_FILE;
-use crate::record::{self, Landed, RunRecord, TaskRecord};
+use crate::record::{self, Landed, RunRecord, TaskRecord, Usage};
 use crate::review::{Case, Person, Review, Status, Verdict};
 use crate::sandbox::{Access, Tool};
 use crate::score::Selector;
@@ -40,21 +40,6 @@ pub enum Outcome {
     /// Holds what the user should look at closely.
     Approved(Vec<String>),
     Stopped(String),
-}
-
-/// A line in the log of all runs.
-#[derive(Serialize)]
-pub struct LogLine<'a> {
-    pub started: Timestamp,
-    pub ended: Timestamp,
-    pub task: &'a str,
-    pub author: &'a str,
-    pub reviewers: &'a [String],
-    pub outcome: &'a str,
-    pub calls: u32,
-    /// Share of credits left before and after, from 0 to 1.
-    pub before: BTreeMap<String, f64>,
-    pub after: BTreeMap<String, f64>,
 }
 
 #[derive(Deserialize)]
@@ -225,25 +210,6 @@ pub struct Done {
     pub record: TaskRecord,
 }
 
-impl Done {
-    pub fn log_line(&self, before: &Snapshot, after: &Snapshot) -> LogLine<'_> {
-        LogLine {
-            started: self.started,
-            ended: Timestamp::now(),
-            task: &self.record.title,
-            author: self.record.author.as_ref().map_or("", |a| &a.name),
-            reviewers: &self.reviewers,
-            outcome: match &self.outcome {
-                Outcome::Approved(_) => "approved",
-                Outcome::Stopped(why) => why,
-            },
-            calls: self.calls,
-            before: before.remaining(),
-            after: after.remaining(),
-        }
-    }
-}
-
 /// For records that must not stand in the way of approved work.
 pub fn warn(result: Result<()>) {
     if let Err(e) = result {
@@ -393,23 +359,29 @@ impl<'a> Team<'a> {
         Ok(())
     }
 
-    /// Adds to the log of all runs.
-    pub fn log(&self, line: &LogLine) -> Result<()> {
-        let names: Vec<&str> = std::iter::once(line.author)
-            .chain(line.reviewers.iter().map(String::as_str))
-            .filter(|n| !n.is_empty())
+    /// Remembers who just worked, so that the next picks share the work out.
+    pub fn record_picks(&self, done: &Done) -> Result<()> {
+        let author = done.record.author.as_ref().map(|a| a.name.as_str());
+        let names: Vec<&str> = author
+            .into_iter()
+            .chain(done.reviewers.iter().map(String::as_str))
             .collect();
-        self.store.record_picks(&names)?;
-        self.store.log(line)
+        self.store.record_picks(&names)
     }
 
     /// Records who did what, and puts approved work into the user's project.
-    pub fn finish(&self, repo: &Path, started: Timestamp, tasks: &[TaskRecord]) -> Result<()> {
+    pub fn finish(
+        &self,
+        repo: &Path,
+        started: Timestamp,
+        tasks: &[TaskRecord],
+        usage: &Usage,
+    ) -> Result<()> {
         let changed = self.has_changes();
-        warn(self.save_record(repo, started, tasks, false));
+        warn(self.save_record(repo, started, tasks, usage, false));
         if changed {
             self.apply(repo)?;
-            warn(self.save_record(repo, started, tasks, true));
+            warn(self.save_record(repo, started, tasks, usage, true));
         }
         Ok(())
     }
@@ -419,6 +391,7 @@ impl<'a> Team<'a> {
         repo: &Path,
         started: Timestamp,
         tasks: &[TaskRecord],
+        usage: &Usage,
         applied: bool,
     ) -> Result<()> {
         let record = RunRecord {
@@ -429,6 +402,7 @@ impl<'a> Team<'a> {
             base: self.root.base(),
             content: self.has_changes().then(|| lock(&self.head).clone()),
             applied,
+            usage,
             tasks,
         };
         store::save(&self.folder.join(record::FILE), &record)
@@ -451,14 +425,19 @@ pub fn run(
     let started = Timestamp::now();
     let done = team.work(task, None, folder, &snapshot, author)?;
     let after = store.snapshot(config, true)?;
-    warn(team.log(&done.log_line(&snapshot, &after)));
+    warn(team.record_picks(&done));
+    let usage = Usage {
+        before: snapshot.remaining(),
+        after: after.remaining(),
+        calls: done.calls,
+    };
     println!("Details: {}", team.folder.display());
     if let Outcome::Approved(look_at) = &done.outcome {
         for item in look_at {
             println!("CHECK  {item}");
         }
     }
-    team.finish(repo, started, &[done.record])?;
+    team.finish(repo, started, &[done.record], &usage)?;
     match done.outcome {
         Outcome::Approved(_) => {
             println!("Approved. The change is in your project, uncommitted, for you to review.");

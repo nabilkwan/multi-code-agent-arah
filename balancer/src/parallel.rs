@@ -11,7 +11,8 @@ use crate::inspect;
 use crate::outside::Outside;
 use crate::plan::{Plan, Step};
 use crate::record::TaskRecord;
-use crate::run::{Done, LogLine, Outcome, Team, warn};
+use crate::record::Usage;
+use crate::run::{Done, Outcome, Team, warn};
 use crate::score::Selector;
 use crate::store::{Snapshot, Store};
 
@@ -85,9 +86,7 @@ pub fn run(
             states[i] = match result {
                 Ok(done) => {
                     calls += done.calls;
-                    // Agents work side by side, so credits cannot be told apart by task.
-                    let none = Snapshot::default();
-                    warn(team.log(&done.log_line(&none, &none)));
+                    warn(team.record_picks(&done));
                     records[i] = Some(done.record);
                     match done.outcome {
                         Outcome::Approved(items) => {
@@ -108,23 +107,12 @@ pub fn run(
     })?;
 
     let approved = states.iter().filter(|s| **s == State::Approved).count();
-    let outcome = if approved == count {
-        "approved".to_string()
-    } else {
-        format!("{approved} of {count} tasks approved")
-    };
     let after = store.snapshot(config, true)?;
-    warn(team.log(&LogLine {
-        started,
-        ended: Timestamp::now(),
-        task: &format!("Plan of {count} tasks"),
-        author: "",
-        reviewers: &[],
-        outcome: &outcome,
-        calls,
+    let usage = Usage {
         before: before.remaining(),
         after: after.remaining(),
-    }));
+        calls,
+    };
     let records: Vec<TaskRecord> = plan
         .steps
         .iter()
@@ -150,7 +138,7 @@ pub fn run(
     for item in look_at {
         println!("CHECK  {item}");
     }
-    team.finish(repo, started, &records)?;
+    team.finish(repo, started, &records, &usage)?;
     if team.has_changes() {
         println!("The approved work is in your project, uncommitted, for you to review.");
     } else {

@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use integrator::config::{self, Config};
-use integrator::forge::{Forge, Identity, Pull, Remote};
+use integrator::forge::{Forge, Identity, Pull, PullRef, Remote, State};
 use integrator::github::GitHub;
-use integrator::{git, open};
+use integrator::{git, open, track};
 
 #[derive(Parser)]
 #[command(about = "Opens pull requests with work a balancer run approved")]
@@ -33,6 +33,12 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Ask GitHub what became of the pull requests that are still open, for `balancer report`
+    Sync {
+        /// The balancer's runs [default: ~/.local/state/balancer/runs]
+        #[arg(long)]
+        runs: Option<PathBuf>,
+    },
 }
 
 /// Shows what would happen without signing in to GitHub.
@@ -50,29 +56,68 @@ impl Forge for Preview {
         anyhow::bail!("a preview pushes nothing")
     }
 
-    fn open_pull(&self, _: &Pull) -> Result<String> {
+    fn open_pull(&self, _: &Pull) -> Result<PullRef> {
         anyhow::bail!("a preview opens nothing")
+    }
+
+    fn state(&self, _: u64, _: &str) -> Result<State> {
+        anyhow::bail!("a preview asks nothing")
     }
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let Cmd::Open {
-        run,
-        repo,
-        base,
-        yes,
-    } = cli.command;
+    let path = match cli.config {
+        Some(path) => path,
+        None => config::default_path()?,
+    };
+    match cli.command {
+        Cmd::Open {
+            run,
+            repo,
+            base,
+            yes,
+        } => open(&path, &run, &repo, &base, yes),
+        Cmd::Sync { runs } => sync(&path, runs),
+    }
+}
+
+fn sync(path: &std::path::Path, runs: Option<PathBuf>) -> Result<()> {
+    let runs = match runs {
+        Some(runs) => runs,
+        None => config::balancer_runs()?,
+    };
+    let config = Config::load(path)?;
+    let ask = |tracked: &track::Tracked| {
+        let (owner, name) = tracked
+            .repo
+            .split_once('/')
+            .context("pull.json names no repo")?;
+        let github = GitHub::new(config.clone(), owner.into(), name.into());
+        github.state(tracked.number, &tracked.commit)
+    };
+    for (run, tracked) in track::sync(&runs, &ask)? {
+        println!(
+            "{run}  #{} {:?}  {}",
+            tracked.number, tracked.state, tracked.url
+        );
+    }
+    Ok(())
+}
+
+fn open(
+    path: &std::path::Path,
+    run: &std::path::Path,
+    repo: &std::path::Path,
+    base: &str,
+    yes: bool,
+) -> Result<()> {
     let opened = if yes {
-        let path = match cli.config {
-            Some(path) => path,
-            None => config::default_path()?,
-        };
-        let (owner, name) = git::github_repo(&repo)?;
-        let github = GitHub::new(Config::load(&path)?, owner, name);
-        open::open(&github, &repo, &run, &base, true)?
+        let (owner, name) = git::github_repo(repo)?;
+        let github = GitHub::new(Config::load(path)?, owner, name);
+        open::open(&github, repo, run, base, true)?
     } else {
-        open::open(&Preview, &repo, &run, &base, false)?
+        open::open(&Preview, repo, run, base, false)?
     };
     println!(
         "Branch: {}\nCommit: {}\nTitle: {}\n",

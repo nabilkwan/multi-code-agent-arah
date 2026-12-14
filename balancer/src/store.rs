@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -86,16 +85,6 @@ impl Store {
     /// The last readings, without starting any agent.
     pub fn saved(&self, config: &Config) -> Result<Snapshot> {
         self.read_some(config, |_, _| false)
-    }
-
-    /// Adds a line to the run log.
-    pub fn log<T: Serialize>(&self, record: &T) -> Result<()> {
-        let mut file = File::options()
-            .create(true)
-            .append(true)
-            .open(self.dir.join("runs.jsonl"))?;
-        writeln!(file, "{}", serde_json::to_string(record)?)?;
-        Ok(())
     }
 
     pub fn last_picked(&self) -> BTreeMap<String, Timestamp> {

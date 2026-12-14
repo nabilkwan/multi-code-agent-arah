@@ -1,19 +1,24 @@
 //! Opens pull requests on a made-up GitHub: a bare repo in a temporary folder.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
 use anyhow::Result;
-use integrator::forge::{Forge, Identity, Pull, Remote};
+use integrator::forge::{Forge, Identity, Pull, PullRef, Remote, State};
 use integrator::open::{Opened, open};
 use integrator::temp::TempDir;
+use integrator::track::{self, Tracked};
 use serde_json::{Value, json};
 
 struct Fake {
     remote: PathBuf,
     opened: Mutex<Vec<Pull>>,
+    /// What GitHub would say about each pull request; asking about one it does not know fails.
+    states: Mutex<BTreeMap<u64, State>>,
+    asked: Mutex<Vec<u64>>,
 }
 
 impl Forge for Fake {
@@ -31,10 +36,24 @@ impl Forge for Fake {
         })
     }
 
-    fn open_pull(&self, pull: &Pull) -> Result<String> {
+    fn open_pull(&self, pull: &Pull) -> Result<PullRef> {
         let mut opened = self.opened.lock().unwrap();
         opened.push(pull.clone());
-        Ok(format!("https://github.example/pull/{}", opened.len()))
+        let number = opened.len() as u64;
+        Ok(PullRef {
+            repo: "me/pilot".into(),
+            number,
+            url: format!("https://github.example/pull/{number}"),
+        })
+    }
+
+    fn state(&self, number: u64, _: &str) -> Result<State> {
+        self.asked.lock().unwrap().push(number);
+        let states = self.states.lock().unwrap();
+        states
+            .get(&number)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("no pull request {number}"))
     }
 }
 
@@ -143,6 +162,8 @@ impl World {
             fake: Fake {
                 remote,
                 opened: Mutex::default(),
+                states: Mutex::default(),
+                asked: Mutex::default(),
             },
             temp,
             base,
@@ -372,4 +393,59 @@ fn it_works_from_a_subfolder_of_the_repo() {
     let opened = open(&w.fake, &elsewhere, &run, "main", false).unwrap();
     let tree = format!("{}^{{tree}}", opened.commit);
     assert_eq!(git(&w.repo(), &["rev-parse", &tree]), w.approved);
+}
+
+#[test]
+fn an_opened_pull_request_is_kept_in_the_run_folder() {
+    let world = World::new();
+    world.open(false).unwrap();
+    let run = world.temp.path().join("runs/20261210-010000.000");
+    assert_eq!(track::load(&run).unwrap(), None);
+
+    let opened = world.open(true).unwrap();
+    let tracked = track::load(&run).unwrap().unwrap();
+    assert_eq!(
+        tracked,
+        Tracked {
+            repo: "me/pilot".into(),
+            number: 1,
+            url: "https://github.example/pull/1".into(),
+            commit: opened.commit,
+            state: State::Open,
+        }
+    );
+}
+
+#[test]
+fn sync_asks_only_about_open_pull_requests_and_saves_the_answer() {
+    let world = World::new();
+    world.open(true).unwrap();
+    let runs = world.temp.path().join("runs");
+    let forge = |tracked: &Tracked| {
+        assert_eq!(tracked.repo, "me/pilot");
+        world.fake.state(tracked.number, &tracked.commit)
+    };
+
+    world.fake.states.lock().unwrap().insert(1, State::Open);
+    let all = track::sync(&runs, &forge).unwrap();
+    assert_eq!(all[0].1.state, State::Open);
+
+    world
+        .fake
+        .states
+        .lock()
+        .unwrap()
+        .insert(1, State::MergedAfterChanges);
+    let all = track::sync(&runs, &forge).unwrap();
+    assert_eq!(all[0].0, "20261210-010000.000");
+    assert_eq!(all[0].1.state, State::MergedAfterChanges);
+    let saved = track::load(&runs.join("20261210-010000.000"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.state, State::MergedAfterChanges);
+
+    // A settled pull request does not change any more, so GitHub is not asked again.
+    world.fake.states.lock().unwrap().clear();
+    track::sync(&runs, &forge).unwrap();
+    assert_eq!(*world.fake.asked.lock().unwrap(), [1, 1]);
 }

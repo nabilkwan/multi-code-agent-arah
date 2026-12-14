@@ -104,13 +104,11 @@ fn separate_tasks_are_done_at_the_same_time() {
     assert_ne!(times["one"].0, times["two"].0, "{text}");
     assert!(text.contains("DONE   [one] Task one"), "{text}");
 
-    let log = fs::read_to_string(world.path("state/runs.jsonl")).unwrap();
-    assert_eq!(log.lines().count(), 3, "{log}");
-    let total: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
-    assert_eq!(
-        (&total["outcome"], &total["calls"]),
-        (&"approved".into(), &4.into())
-    );
+    let records = files(&world.path("state/runs"));
+    let record = records.iter().find(|p| p.ends_with("run.json")).unwrap();
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(record).unwrap()).unwrap();
+    assert_eq!(record["usage"]["calls"], 4);
 }
 
 /// Passes unless both files hold the same word.

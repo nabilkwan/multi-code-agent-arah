@@ -1,6 +1,7 @@
 //! Where pull requests are opened. Tests put their own version in its place.
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 
 /// A pull request to open.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,11 +29,35 @@ pub struct Remote {
     pub settings: Vec<(String, String)>,
 }
 
+/// A pull request that was opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRef {
+    /// Owner and name, such as `me/pilot`.
+    pub repo: String,
+    pub number: u64,
+    pub url: String,
+}
+
+/// What became of a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Open,
+    /// Merged with exactly the integrator's commit.
+    Merged,
+    /// Someone added commits of their own before merging.
+    MergedAfterChanges,
+    /// Closed without merging.
+    Closed,
+}
+
 pub trait Forge {
     fn identity(&self) -> Result<Identity>;
 
     fn remote(&self) -> Result<Remote>;
 
-    /// Returns the pull request's address.
-    fn open_pull(&self, pull: &Pull) -> Result<String>;
+    fn open_pull(&self, pull: &Pull) -> Result<PullRef>;
+
+    /// `ours` is the commit the integrator pushed.
+    fn state(&self, number: u64, ours: &str) -> Result<State>;
 }

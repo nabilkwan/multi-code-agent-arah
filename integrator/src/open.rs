@@ -2,8 +2,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::forge::{Forge, Pull};
+use crate::forge::{Forge, Pull, State};
 use crate::record::RunRecord;
+use crate::track::{self, Tracked};
 use crate::{git, pull};
 
 /// What `open` did or would do.
@@ -51,7 +52,19 @@ pub fn open(forge: &dyn Forge, repo: &Path, run: &Path, base: &str, push: bool) 
     };
     if push {
         git::push_new(repo, &forge.remote()?, &opened.commit, &opened.branch)?;
-        opened.url = Some(forge.open_pull(&opened.pull)?);
+        let pull = forge.open_pull(&opened.pull)?;
+        let tracked = Tracked {
+            repo: pull.repo,
+            number: pull.number,
+            url: pull.url.clone(),
+            commit: opened.commit.clone(),
+            state: State::Open,
+        };
+        opened.url = Some(pull.url);
+        // The pull request is open either way; only the report would miss it.
+        if let Err(e) = track::save(run, &tracked) {
+            eprintln!("warning: {e:#}");
+        }
     }
     Ok(opened)
 }

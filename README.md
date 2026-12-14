@@ -2,7 +2,7 @@
 
 A system for running several coding agents in parallel while forcing every change through review before it reaches `main`. A Rust credit balancer shares the work between agents according to the credits each has left. [Arah Agent](https://github.com/Hazqeel09/arah-agent)'s swarm mode is optional, for runs that use a single provider.
 
-**Status:** Phase 4. The balancer can run one task, or several at the same time, and the integrator opens a pull request with the approved work.
+**Status:** Phase 5, daily use. Phases 1 to 4 are built, and the GitHub gate was proved on a pilot repo: an agent-made pull request cannot merge without your approval.
 
 ## Use the balancer
 
@@ -20,11 +20,12 @@ balancer check task.toml                       # check uncommitted changes again
 balancer exam                                  # show what the reviewer exam would run; --yes starts it
 balancer run task.toml                         # one agent writes, others review (uses credits)
 balancer parallel plan.toml                    # several agents write at once (uses credits)
+balancer report --since 14d                    # how authors and reviewers did, and what it cost
 ```
 
 If your config is from Phase 1, add a `level` to each agent, as in [config.example.toml](balancer/config.example.toml). Without one an agent counts as low.
 
-`run` and `parallel` never commit. Approved work is left uncommitted in your project; everything else stays out of it. What the agents said is kept in `~/.local/state/balancer`, with a `run.json` for each run that says who wrote, approved or rejected each task, and why any task stopped.
+`run` and `parallel` never commit. Approved work is left uncommitted in your project; everything else stays out of it. What the agents said is kept in `~/.local/state/balancer`, with a `run.json` for each run that says who wrote, approved or rejected each task, why any task stopped, and each agent's share of credits before and after the run.
 
 `parallel` takes a plan with several tasks ([example](docs/plan.example.toml)). Tasks that might share a file take turns, and a task waits until the ones it `needs` are approved. Approved work is combined one task at a time and checked again. If a task stops, finished work is kept and the tasks that need it are skipped. `--authors` sets how many tasks run at once (1 to 4, normally 2).
 
@@ -38,7 +39,10 @@ The integrator turns one run into one pull request: a commit with exactly the fi
 cargo install --path integrator
 integrator open ~/.local/state/balancer/runs/<run>             # show what it would open
 integrator open ~/.local/state/balancer/runs/<run> --yes       # push the branch and open it
+integrator sync                                                # fetch what became of open pull requests
 ```
+
+`open --yes` keeps the pull request's number in the run's folder. `sync` asks GitHub, read-only, whether each one is still open, merged as it was, merged after someone added commits, or closed. `balancer report` then counts the last two as misses for the reviewers who approved the work; it reads only files and never contacts GitHub.
 
 ## How it works
 
