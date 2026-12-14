@@ -12,6 +12,7 @@ pub mod plan;
 pub mod prompts;
 pub mod proxy;
 pub mod record;
+pub mod report;
 pub mod review;
 pub mod run;
 pub mod sandbox;

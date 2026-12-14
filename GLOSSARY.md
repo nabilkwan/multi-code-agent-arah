@@ -46,5 +46,13 @@ The program that turns a run's approved work into a pull request, so that a pers
 _Avoid_: merger, bot
 
 **Run record**:
-The account of a run: who wrote, approved, rejected or judged each task, and why any of them stopped.
+The account of a run: who wrote, approved, rejected or judged each task, why any of them stopped, and how much of each agent's credits the run used.
 _Avoid_: log, report
+
+**Overruled rejection**:
+A rejection that a judge set aside because the author was right.
+_Avoid_: false positive
+
+**Miss**:
+Approved work that the user closed, or changed before merging, so the reviewers who approved it missed something.
+_Avoid_: false negative

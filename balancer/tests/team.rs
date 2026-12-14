@@ -14,6 +14,7 @@ use balancer::agent::Request;
 use balancer::checks::Outcome;
 use balancer::config::{Agent, Config};
 use balancer::outside::Outside;
+use balancer::report::{self, Report};
 use balancer::run;
 use balancer::store::Store;
 use balancer::task::{Project, Task};
@@ -605,8 +606,61 @@ fn stopped_work_is_never_recorded_as_approved() {
 }
 
 #[test]
-fn approved_work_is_applied_even_if_the_log_cannot_be_written() {
+fn approved_work_is_applied_even_if_the_picks_cannot_be_saved() {
     let world = World::new().author(GOOD).reviewer(YES);
-    fs::create_dir_all(world.path("state/runs.jsonl")).unwrap();
+    fs::create_dir_all(world.path("state/picks.json")).unwrap();
     world.run().approved();
+}
+
+fn report_of(world: &World) -> Report {
+    let runs = report::load(&world.path("state/runs")).unwrap();
+    Report::new(&runs, None, 0.15)
+}
+
+#[test]
+fn the_report_counts_overruled_rejections() {
+    let world = World::new().author(STUBBORN).reviewer(NO).judge(FOR_AUTHOR);
+    world.run().approved();
+    let report = report_of(&world);
+    assert_eq!((report.runs, report.tasks, report.unsettled), (1, 1, 1));
+    let ann = &report.authors["ann"];
+    assert_eq!((ann.tasks, ann.approved, ann.stopped), (1, 1, 0));
+    let rob = &report.reviewers["rob"];
+    assert_eq!((rob.reviews, rob.rejected, rob.overruled), (1, 1, 1));
+    // Credits did not change, so all of the task's use is known and zero.
+    let spend = &report.spend["ann"];
+    assert_eq!(
+        (spend.tasks, spend.used, spend.reset, spend.lowest),
+        (1, 0.0, 0, 0.9)
+    );
+}
+
+#[test]
+fn the_report_counts_approved_work_the_user_changed_as_missed() {
+    let world = World::new().author(GOOD).reviewer(YES);
+    world.run().approved();
+    let run = files(&world.path("state/runs"))
+        .into_iter()
+        .find(|p| p.ends_with("run.json"))
+        .unwrap();
+    let pull = run.with_file_name("pull.json");
+
+    fs::write(&pull, r#"{"state": "open"}"#).unwrap();
+    let rob = &report_of(&world).reviewers["rob"];
+    assert_eq!((rob.settled, rob.missed), (0, 0));
+
+    fs::write(&pull, r#"{"state": "merged"}"#).unwrap();
+    let report = report_of(&world);
+    assert_eq!(
+        (
+            report.reviewers["rob"].settled,
+            report.reviewers["rob"].missed
+        ),
+        (1, 0)
+    );
+    assert_eq!(report.unsettled, 0);
+
+    fs::write(&pull, r#"{"state": "merged_after_changes"}"#).unwrap();
+    let rob = &report_of(&world).reviewers["rob"];
+    assert_eq!((rob.settled, rob.missed), (1, 1));
 }

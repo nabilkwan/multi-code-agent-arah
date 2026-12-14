@@ -13,7 +13,7 @@ use balancer::score::{self, Candidate, Selector};
 use balancer::store::Store;
 use balancer::task::{PROJECT_FILE, Project, Task};
 use balancer::workspace::Workspace;
-use balancer::{checks, doctor, exam, inspect, parallel, run};
+use balancer::{checks, doctor, exam, inspect, parallel, report, run};
 
 /// Picks the coding agent with the most credits to spare.
 #[derive(Parser)]
@@ -91,6 +91,12 @@ enum Cmd {
     },
     /// Test that each agent is locked in its sandbox (uses no credits)
     Doctor,
+    /// Add up how authors and reviewers did and what the work cost (uses no credits)
+    Report {
+        /// Only runs that started this many days ago or later, such as 14d
+        #[arg(long)]
+        since: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -141,6 +147,14 @@ fn main() -> Result<()> {
             hold_exam(&Config::load(&path)?, agent.as_deref(), cases, yes)
         }
         Cmd::Doctor => examine(&Config::load(&path)?),
+        Cmd::Report { since } => {
+            let config = Config::load(&path)?;
+            let since = since.as_deref().map(report::since).transpose()?;
+            let runs = report::load(&config::state_dir()?.join("runs"))?;
+            let reserve = config.reserve_percent / 100.0;
+            print!("{}", report::Report::new(&runs, since, reserve));
+            Ok(())
+        }
     }
 }
 

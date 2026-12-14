@@ -203,11 +203,16 @@ fn approved_work_is_left_uncommitted() {
     result.approved();
     assert_eq!(result.greeting, "hello world\n");
     assert!(result.text.contains("Author: ann"), "{}", result.text);
-    let log = fs::read_to_string(world.path("state/runs.jsonl")).unwrap();
-    let log: serde_json::Value = serde_json::from_str(&log).unwrap();
-    assert_eq!(log["outcome"], "approved");
-    assert_eq!(log["reviewers"][0], "rob");
-    assert_eq!(log["before"]["ann"], 0.9);
+    let record = result
+        .records
+        .iter()
+        .find(|p| p.ends_with("run.json"))
+        .unwrap();
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(record).unwrap()).unwrap();
+    assert_eq!(record["usage"]["before"]["ann"], 0.9);
+    assert_eq!(record["usage"]["calls"], 2);
+    assert!(!world.path("state/runs.jsonl").exists());
 }
 
 #[test]

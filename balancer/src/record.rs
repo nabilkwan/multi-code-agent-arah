@@ -1,9 +1,10 @@
 //! What a run leaves behind: who wrote, reviewed and approved what. Other programs read it.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use jiff::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::review::{Approval, Event, Person};
 
@@ -24,7 +25,18 @@ pub struct RunRecord<'a> {
     pub content: Option<String>,
     /// Whether the approved work is in the user's project.
     pub applied: bool,
+    pub usage: &'a Usage,
     pub tasks: &'a [TaskRecord],
+}
+
+/// Share of credits each agent had left, from 0 to 1. Agents that work side by side cannot be
+/// told apart, so this is for the whole run.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Usage {
+    pub before: BTreeMap<String, f64>,
+    pub after: BTreeMap<String, f64>,
+    /// How often an agent was asked something.
+    pub calls: u32,
 }
 
 #[derive(Debug, Serialize)]
