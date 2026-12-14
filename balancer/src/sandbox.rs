@@ -166,17 +166,10 @@ fn login_files(kind: ReaderKind) -> &'static [&'static str] {
     match kind {
         ReaderKind::Claude => &[".claude/.credentials.json"],
         ReaderKind::Antigravity => &[".gemini/antigravity-cli/antigravity-oauth-token"],
+        // Since 3.10.1 Kiro's program files are in runtime/<version>, renamed by every update.
         ReaderKind::Kiro => &[
             ".local/share/kiro-cli/data.sqlite3",
-            ".local/share/kiro-cli/bun",
-            ".local/share/kiro-cli/bun.sha256",
-            ".local/share/kiro-cli/node",
-            ".local/share/kiro-cli/node.sha256",
-            ".local/share/kiro-cli/tui.js",
-            ".local/share/kiro-cli/tui.js.sha256",
-            ".local/share/kiro-cli/tui.js.jsc",
-            ".local/share/kiro-cli/tui.js.jsc.sha256",
-            ".local/share/kiro-cli/kas",
+            ".local/share/kiro-cli/runtime",
         ],
     }
 }

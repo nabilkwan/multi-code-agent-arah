@@ -4,6 +4,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::forge::{Identity, Remote};
+use crate::temp::TempDir;
 
 fn git(repo: &Path) -> Command {
     let mut command = Command::new("git");
@@ -22,16 +23,59 @@ fn output(mut command: Command) -> Result<String> {
     Ok(String::from_utf8(done.stdout)?.trim().to_string())
 }
 
-/// Fails unless the object exists and has the given kind.
-pub fn ensure_object(repo: &Path, id: &str, kind: &str) -> Result<()> {
+fn ensure_id(id: &str) -> Result<()> {
     ensure!(
         !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()),
         "{id:?} is not a git id"
     );
+    Ok(())
+}
+
+/// Fails unless the object exists and has the given kind.
+pub fn ensure_object(repo: &Path, id: &str, kind: &str) -> Result<()> {
+    ensure_id(id)?;
     let mut command = git(repo);
     command.args(["cat-file", "-t", id]);
     let found = output(command).with_context(|| format!("{id} is not in {}", repo.display()))?;
     ensure!(found == kind, "{id} is a {found}, not a {kind}");
+    Ok(())
+}
+
+/// Applies the patch to the base commit's files and fails unless the result is exactly the
+/// expected tree. Uses a private index, so no branch, index or working folder changes.
+pub fn rebuild(repo: &Path, base: &str, patch: &Path, expected: &str) -> Result<()> {
+    ensure_id(expected)?;
+    let mut command = git(repo);
+    command.args(["rev-parse", "--show-toplevel"]);
+    // From a subfolder, git apply would skip the files outside it.
+    let top = output(command)?;
+    let temp = TempDir::new()?;
+    let index = temp.path().join("index");
+    let step = |args: &[&str]| {
+        let mut command = git(Path::new(&top));
+        command.env("GIT_INDEX_FILE", &index).args(args);
+        output(command)
+    };
+    step(&["read-tree", base])?;
+    let size = std::fs::metadata(patch)
+        .with_context(|| format!("cannot read {}", patch.display()))?
+        .len();
+    if size > 0 {
+        let patch = patch.to_str().context("bad path")?;
+        step(&[
+            "apply",
+            "--cached",
+            "--binary",
+            "--whitespace=nowarn",
+            patch,
+        ])
+        .context("the run's patch does not fit its base commit")?;
+    }
+    let tree = step(&["write-tree"])?;
+    ensure!(
+        tree == expected,
+        "the run's patch gives {tree}, not the approved files {expected}"
+    );
     Ok(())
 }
 
