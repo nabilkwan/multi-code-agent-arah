@@ -313,3 +313,55 @@ fn a_short_exam_sets_no_level() {
     );
     assert!(!text.contains("set level"), "{text}");
 }
+
+#[test]
+fn a_killed_run_leaves_a_record_of_where_it_stopped() {
+    let world = World::new().author(GOOD).reviewer("sleep 60; approve");
+    fs::create_dir_all(world.path("config")).unwrap();
+    fs::write(world.path("config/config.toml"), &world.config).unwrap();
+    let task = world.path("task.toml");
+    fs::write(
+        &task,
+        "title = \"Greet\"\ngoal = \"g\"\ncriteria = [\"c\"]\nfiles = [\"src/*.txt\"]\n",
+    )
+    .unwrap();
+    let mut balancer = Command::new(env!("CARGO_BIN_EXE_balancer"))
+        .args([
+            "run",
+            task.to_str().unwrap(),
+            "--repo",
+            world.path("repo").to_str().unwrap(),
+        ])
+        .env("HOME", world.path("home"))
+        .env("BALANCER_CONFIG_DIR", world.path("config"))
+        .env("BALANCER_STATE_DIR", world.path("state"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let wrote = |p: &PathBuf| p.to_string_lossy().ends_with("-write-ann.txt");
+    let start = std::time::Instant::now();
+    while !files(&world.path("state/runs")).iter().any(wrote) {
+        assert!(start.elapsed().as_secs() < 60, "the author never finished");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    // The reviewer is now asleep in its sandbox.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    balancer.kill().unwrap();
+    balancer.wait().unwrap();
+
+    let records = files(&world.path("state/runs"));
+    let record = records.iter().find(|p| p.ends_with("run.json"));
+    let record = record.unwrap_or_else(|| panic!("no run.json in {records:?}"));
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(record).unwrap()).unwrap();
+    assert_eq!(record["ended"], serde_json::Value::Null, "{record}");
+    assert_eq!(record["tasks"][0]["title"], "Greet", "{record}");
+    assert_eq!(record["tasks"][0]["author"]["name"], "ann", "{record}");
+    let status = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(world.path("repo"))
+        .output()
+        .unwrap();
+    assert!(status.stdout.is_empty());
+}

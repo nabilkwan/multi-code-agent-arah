@@ -137,6 +137,11 @@ pub enum Event {
         upheld: bool,
         reason: String,
     },
+    /// An agent failed, and another took over its part.
+    Replaced {
+        agent: String,
+        why: String,
+    },
 }
 
 /// Who stands behind an approved change.
@@ -275,6 +280,54 @@ impl Case {
             !self.rejected_changes.contains(change),
             "this exact change was already rejected"
         );
+        self.check_reviewers(risk, &reviewers)?;
+        self.history.push(Event::Submitted {
+            change: change.to_string(),
+            risk,
+            reviewers: reviewers.iter().map(|r| r.name.clone()).collect(),
+        });
+        self.risk = risk;
+        self.change = change.to_string();
+        self.reviewers = reviewers;
+        self.approved.clear();
+        self.overruled.clear();
+        self.rejection = None;
+        self.next_review();
+        Ok(())
+    }
+
+    /// Notes that an author failed and another one starts over.
+    pub fn replaced(&mut self, agent: &str, why: &str) {
+        self.history.push(Event::Replaced {
+            agent: agent.to_string(),
+            why: why.to_string(),
+        });
+    }
+
+    /// A reviewer who failed hands its review to another. The same rules apply as when the change
+    /// was submitted, and approvals already given still count.
+    pub fn replace_reviewer(&mut self, gone: &str, by: Person, why: &str) -> Result<()> {
+        let Status::Review(waiting) = &self.status else {
+            bail!("no review is expected now");
+        };
+        ensure!(
+            waiting.iter().any(|w| w == gone),
+            "{gone} is not a waiting reviewer"
+        );
+        let mut reviewers = self.reviewers.clone();
+        reviewers.retain(|r| r.name != gone);
+        reviewers.push(by);
+        self.check_reviewers(self.risk, &reviewers)?;
+        self.history.push(Event::Replaced {
+            agent: gone.to_string(),
+            why: why.to_string(),
+        });
+        self.reviewers = reviewers;
+        self.next_review();
+        Ok(())
+    }
+
+    fn check_reviewers(&self, risk: Risk, reviewers: &[Person]) -> Result<()> {
         let names: BTreeSet<_> = reviewers.iter().map(|r| &r.name).collect();
         ensure!(names.len() == reviewers.len(), "a reviewer is listed twice");
         ensure!(
@@ -300,18 +353,6 @@ impl Case {
                 "a high-risk change needs a highly skilled reviewer or author"
             );
         }
-        self.history.push(Event::Submitted {
-            change: change.to_string(),
-            risk,
-            reviewers: reviewers.iter().map(|r| r.name.clone()).collect(),
-        });
-        self.risk = risk;
-        self.change = change.to_string();
-        self.reviewers = reviewers;
-        self.approved.clear();
-        self.overruled.clear();
-        self.rejection = None;
-        self.next_review();
         Ok(())
     }
 
@@ -672,5 +713,53 @@ mod tests {
         case.dispute("r").unwrap();
         case.no_judge().unwrap();
         assert!(matches!(case.status(), Status::Stuck(_)));
+    }
+
+    #[test]
+    fn a_replacement_reviewer_must_follow_the_same_rules() {
+        let mut case = started(Risk::Normal, vec![mid("b")]);
+        let same_family = Person {
+            family: Some("author".into()),
+            ..mid("twin")
+        };
+        assert!(case.replace_reviewer("b", same_family, "crashed").is_err());
+        assert!(
+            case.replace_reviewer("b", person("weak", Level::Low), "crashed")
+                .is_err()
+        );
+        assert!(
+            case.replace_reviewer("b", mid("author"), "crashed")
+                .is_err()
+        );
+        assert!(
+            case.replace_reviewer("nobody", mid("c"), "crashed")
+                .is_err()
+        );
+        assert_eq!(case.status(), &Status::Review(vec!["b".into()]));
+
+        case.replace_reviewer("b", mid("c"), "crashed").unwrap();
+        assert_eq!(case.status(), &Status::Review(vec!["c".into()]));
+        case.review("c", "v1", approve()).unwrap();
+        let approval = case.approval().unwrap();
+        assert_eq!(approval.approved_by, vec![mid("c")]);
+    }
+
+    #[test]
+    fn approvals_given_before_a_replacement_still_count() {
+        let mut case = started(Risk::High, vec![high("b"), mid("c")]);
+        case.review("b", "v1", approve()).unwrap();
+        // A high-risk change still needs two reviewers, so c cannot just be dropped.
+        case.replace_reviewer("c", mid("d"), "timed out").unwrap();
+        assert_eq!(case.status(), &Status::Review(vec!["d".into()]));
+        case.review("d", "v1", approve()).unwrap();
+        let names: Vec<_> = case
+            .approval()
+            .unwrap()
+            .approved_by
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, ["b", "d"]);
+        assert!(case.replace_reviewer("d", mid("e"), "late").is_err());
     }
 }

@@ -17,7 +17,8 @@ pub const VERSION: u32 = 1;
 pub struct RunRecord<'a> {
     pub version: u32,
     pub started: Timestamp,
-    pub ended: Timestamp,
+    /// Missing while the run is going, and after it was killed.
+    pub ended: Option<Timestamp>,
     pub project: PathBuf,
     /// The commit the run started from.
     pub base: &'a str,
@@ -39,7 +40,7 @@ pub struct Usage {
     pub calls: u32,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TaskRecord {
     pub id: Option<String>,
     pub title: String,
@@ -51,7 +52,7 @@ pub struct TaskRecord {
 }
 
 /// Approved work that was added to the run's result.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Landed {
     #[serde(flatten)]
     pub approval: Approval,
@@ -64,6 +65,18 @@ pub struct Landed {
 }
 
 impl TaskRecord {
+    /// A task whose author just started.
+    pub fn begun(id: Option<&str>, title: &str, author: Person) -> Self {
+        Self {
+            id: id.map(String::from),
+            title: title.to_string(),
+            author: Some(author),
+            approval: None,
+            stopped: None,
+            history: Vec::new(),
+        }
+    }
+
     /// A task that nobody worked on.
     pub fn stopped(id: &str, title: &str, why: &str) -> Self {
         Self {

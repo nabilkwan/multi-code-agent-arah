@@ -38,7 +38,6 @@ pub fn run(
     let team = Team::new(outside, config, store, repo)?;
     let before = store.snapshot(config, true)?;
     before.warn();
-    let started = Timestamp::now();
     let count = plan.steps.len();
     println!("{count} tasks, up to {authors} at once");
 
@@ -138,7 +137,7 @@ pub fn run(
     for item in look_at {
         println!("CHECK  {item}");
     }
-    team.finish(repo, started, &records, &usage)?;
+    team.finish(&records, &usage)?;
     if team.has_changes() {
         println!("The approved work is in your project, uncommitted, for you to review.");
     } else {

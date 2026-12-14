@@ -16,6 +16,8 @@ const PULL_FILE: &str = "pull.json";
 #[derive(Debug, Deserialize)]
 pub struct Run {
     pub started: Timestamp,
+    /// Missing if the run was killed.
+    pub ended: Option<Timestamp>,
     /// Runs from before credits were recorded have none.
     pub usage: Option<Usage>,
     pub tasks: Vec<Task>,
@@ -135,6 +137,8 @@ pub struct Report {
     pub tasks: u32,
     /// Runs whose pull request is still open, or whose result was never fetched.
     pub unsettled: u32,
+    /// Runs that were killed, or are still going.
+    pub unfinished: u32,
     pub authors: BTreeMap<String, Author>,
     pub reviewers: BTreeMap<String, Reviewer>,
     pub spend: BTreeMap<String, Spend>,
@@ -156,6 +160,7 @@ impl Report {
 
     fn add(&mut self, run: &Run) {
         self.runs += 1;
+        self.unfinished += u32::from(run.ended.is_none());
         let settled = matches!(
             run.pull.as_deref(),
             Some("merged" | "merged_after_changes" | "closed")
@@ -312,6 +317,13 @@ impl fmt::Display for Report {
             f,
             "MISSED: approved work you closed or changed before merging, of the pull requests settled."
         )?;
+        if self.unfinished > 0 {
+            writeln!(
+                f,
+                "{} runs never finished; their run.json says which task was going.",
+                self.unfinished
+            )?;
+        }
         if self.unsettled > 0 {
             writeln!(
                 f,
@@ -344,6 +356,7 @@ mod tests {
         };
         Run {
             started: started.parse().unwrap(),
+            ended: Some(started.parse().unwrap()),
             usage: Some(usage),
             tasks: (0..tasks).map(|_| task()).collect(),
             pull: None,
@@ -376,5 +389,17 @@ mod tests {
         assert_eq!(Report::new(&runs, since, 0.15).runs, 1);
         assert!(super::since("14d").unwrap() < Timestamp::now());
         assert!(super::since("two weeks").is_err());
+    }
+
+    #[test]
+    fn runs_that_never_finished_are_counted() {
+        let mut killed = run("2026-12-01T00:00:00Z", usage(0.9, 0.8), 1);
+        killed.ended = None;
+        let report = Report::new(&[killed], None, 0.15);
+        assert_eq!(report.unfinished, 1);
+        assert!(
+            report.to_string().contains("1 runs never finished"),
+            "{report}"
+        );
     }
 }

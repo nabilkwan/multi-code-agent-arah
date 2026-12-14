@@ -22,6 +22,7 @@ use crate::store::{self, Snapshot, Store};
 use crate::task::{PROJECT_FILE, Project, Task};
 use crate::temp::TempDir;
 use crate::text;
+use crate::usage::Reading;
 use crate::workspace::{Changes, Workspace};
 use crate::{exam, inspect, prompts};
 
@@ -35,6 +36,21 @@ const PATCH: &str = "change.patch";
 const UNAPPROVED: &str = "unapproved.patch";
 /// A last resort against an endless loop.
 const MAX_CALLS: u32 = 20;
+
+/// An agent did not answer: it crashed, timed out or ran out of credits. Another agent can take
+/// over its part.
+#[derive(Debug)]
+struct AgentFailed(String);
+
+impl std::fmt::Display for AgentFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} failed", self.0)
+    }
+}
+
+fn failed_agent(error: &anyhow::Error) -> Option<&str> {
+    error.downcast_ref::<AgentFailed>().map(|a| a.0.as_str())
+}
 
 pub enum Outcome {
     /// Holds what the user should look at closely.
@@ -149,7 +165,7 @@ impl Crew<'_> {
         };
         let file = format!("{:02}-{job}-{name}.txt", self.calls);
         std::fs::write(self.folder.join(file), format!("{prompt}\n----\n{said}"))?;
-        result
+        result.context(AgentFailed(name.to_string()))
     }
 
     /// Shows an agent the change in a fresh, read-only copy.
@@ -197,6 +213,12 @@ pub struct Team<'a> {
     /// The project with all approved changes so far.
     head: Mutex<String>,
     turns: Turns,
+    repo: PathBuf,
+    started: Timestamp,
+    /// Agents that failed during this run, so no task picks them again.
+    out: Mutex<BTreeSet<String>>,
+    /// Each task's record so far, by task id.
+    progress: Mutex<BTreeMap<String, TaskRecord>>,
     /// Checks can need a lot of memory, so only one set runs at a time.
     checking: Mutex<()>,
 }
@@ -237,6 +259,10 @@ impl<'a> Team<'a> {
             root,
             project,
             turns: Turns::new(config),
+            repo: repo.canonicalize()?,
+            started: Timestamp::now(),
+            progress: Mutex::default(),
+            out: Mutex::default(),
             checking: Mutex::new(()),
         })
     }
@@ -267,7 +293,7 @@ impl<'a> Team<'a> {
             },
             task,
             workspace: self.root.fork(&head, &head)?,
-            snapshot,
+            readings: self.available(snapshot),
             last_picked: &self.store.last_picked(),
             author: String::new(),
             reviewers: Vec::new(),
@@ -276,10 +302,43 @@ impl<'a> Team<'a> {
         };
         runner.crew.say(&format!("Task: {}", task.title));
         let mut case = None;
-        let result = runner.start(author).and_then(|author| {
-            let case = case.insert(Case::new(author));
-            runner.work(case)
-        });
+        let key = id.unwrap_or_default();
+        let mut replaced: Vec<(String, String)> = Vec::new();
+        let result = loop {
+            let person = match runner.start(author) {
+                Ok(person) => person,
+                Err(e) => match replaced.last() {
+                    Some((gone, why)) => {
+                        break Err(
+                            e.context(format!("{gone} failed and nobody can take over: {why}"))
+                        );
+                    }
+                    None => break Err(e),
+                },
+            };
+            self.note(key, TaskRecord::begun(id, &task.title, person.clone()));
+            let case = case.insert(Case::new(person));
+            for (agent, why) in &replaced {
+                case.replaced(agent, why);
+            }
+            match runner.work(case) {
+                // Another author starts over. An author the user chose is the only one allowed.
+                Err(e) if failed_agent(&e) == Some(runner.author.as_str()) => {
+                    let why = text::clean(&format!("{e:#}"));
+                    runner.crew.say(&format!(
+                        "  {} failed; another author starts over",
+                        runner.author
+                    ));
+                    let gone = runner.author.clone();
+                    runner.take_out(&gone);
+                    if let Err(e) = runner.start_over() {
+                        break Err(e);
+                    }
+                    replaced.push((gone, why));
+                }
+                result => break result,
+            }
+        };
         let outcome = result.unwrap_or_else(|e| Outcome::Stopped(format!("{e:#}")));
 
         let approved = matches!(outcome, Outcome::Approved(_));
@@ -299,7 +358,7 @@ impl<'a> Team<'a> {
             }),
             _ => None,
         };
-        Ok(Done {
+        let done = Done {
             started,
             reviewers: case.as_ref().map_or(Vec::new(), Case::voices),
             calls: runner.crew.calls,
@@ -315,7 +374,9 @@ impl<'a> Team<'a> {
                 history: case.map_or(Vec::new(), |c| c.history().to_vec()),
             },
             outcome,
-        })
+        };
+        self.note(key, done.record.clone());
+        Ok(done)
     }
 
     /// Says which checks fail, if any.
@@ -369,36 +430,46 @@ impl<'a> Team<'a> {
         self.store.record_picks(&names)
     }
 
+    /// The readings of agents that have not failed in this run.
+    fn available(&self, snapshot: &Snapshot) -> BTreeMap<String, Reading> {
+        let out = lock(&self.out);
+        let mut readings = snapshot.readings.clone();
+        readings.retain(|name, _| !out.contains(name));
+        readings
+    }
+
+    /// Saved whenever a task starts or ends, so a run that is killed still says where it stopped.
+    fn note(&self, key: &str, record: TaskRecord) {
+        let mut progress = lock(&self.progress);
+        progress.insert(key.to_string(), record);
+        let tasks: Vec<TaskRecord> = progress.values().cloned().collect();
+        warn(self.save_record(&tasks, &Usage::default(), false, None));
+    }
+
     /// Records who did what, and puts approved work into the user's project.
-    pub fn finish(
-        &self,
-        repo: &Path,
-        started: Timestamp,
-        tasks: &[TaskRecord],
-        usage: &Usage,
-    ) -> Result<()> {
+    pub fn finish(&self, tasks: &[TaskRecord], usage: &Usage) -> Result<()> {
         let changed = self.has_changes();
-        warn(self.save_record(repo, started, tasks, usage, false));
+        let ended = Some(Timestamp::now());
+        warn(self.save_record(tasks, usage, false, ended));
         if changed {
-            self.apply(repo)?;
-            warn(self.save_record(repo, started, tasks, usage, true));
+            self.apply(&self.repo)?;
+            warn(self.save_record(tasks, usage, true, ended));
         }
         Ok(())
     }
 
     fn save_record(
         &self,
-        repo: &Path,
-        started: Timestamp,
         tasks: &[TaskRecord],
         usage: &Usage,
         applied: bool,
+        ended: Option<Timestamp>,
     ) -> Result<()> {
         let record = RunRecord {
             version: record::VERSION,
-            started,
-            ended: Timestamp::now(),
-            project: repo.canonicalize()?,
+            started: self.started,
+            ended,
+            project: self.repo.clone(),
             base: self.root.base(),
             content: self.has_changes().then(|| lock(&self.head).clone()),
             applied,
@@ -422,7 +493,6 @@ pub fn run(
     let snapshot = store.snapshot(config, true)?;
     snapshot.warn();
     let folder = team.folder.clone();
-    let started = Timestamp::now();
     let done = team.work(task, None, folder, &snapshot, author)?;
     let after = store.snapshot(config, true)?;
     warn(team.record_picks(&done));
@@ -437,7 +507,7 @@ pub fn run(
             println!("CHECK  {item}");
         }
     }
-    team.finish(repo, started, &[done.record], &usage)?;
+    team.finish(&[done.record], &usage)?;
     match done.outcome {
         Outcome::Approved(_) => {
             println!("Approved. The change is in your project, uncommitted, for you to review.");
@@ -452,7 +522,8 @@ struct Runner<'a> {
     crew: Crew<'a>,
     task: &'a Task,
     workspace: Workspace,
-    snapshot: &'a Snapshot,
+    /// Usage of the agents still available; one that fails is taken out.
+    readings: BTreeMap<String, Reading>,
     last_picked: &'a BTreeMap<String, Timestamp>,
     author: String,
     reviewers: Vec<String>,
@@ -465,11 +536,56 @@ impl Runner<'_> {
     fn selector(&self, risk: Risk) -> Selector<'_> {
         Selector {
             config: self.crew.config,
-            readings: &self.snapshot.readings,
+            readings: &self.readings,
             last_picked: self.last_picked,
             now: Timestamp::now(),
             risk,
         }
+    }
+
+    /// Keeps an agent that failed out of the rest of the run, for every task.
+    fn take_out(&mut self, name: &str) {
+        lock(&self.team.out).insert(name.to_string());
+        self.readings.remove(name);
+    }
+
+    /// Throws away a failed author's half-done work.
+    fn start_over(&mut self) -> Result<()> {
+        let head = lock(&self.team.head).clone();
+        self.workspace = self.team.root.fork(&head, &head)?;
+        self.change = None;
+        self.reviewers.clear();
+        Ok(())
+    }
+
+    /// Hands a failed reviewer's review to the best other reviewer the rules allow.
+    fn replace_reviewer(
+        &mut self,
+        case: &mut Case,
+        gone: &str,
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        let why = text::clean(&format!("{error:#}"));
+        self.take_out(gone);
+        let candidates = self
+            .selector(Risk::Normal)
+            .rank(Role::Review, Some(&self.author));
+        for candidate in candidates {
+            if case.is_reviewer(&candidate.name) {
+                continue;
+            }
+            let person = self.person(&candidate.name)?;
+            if case.replace_reviewer(gone, person, &why).is_ok() {
+                self.crew.lock_test(&candidate.name)?;
+                self.crew.say(&format!(
+                    "  {gone} failed; {} reviews instead",
+                    candidate.name
+                ));
+                self.reviewers.push(candidate.name);
+                return Ok(());
+            }
+        }
+        bail!("{gone} gave no usable review, and nobody else may review it: {why}")
     }
 
     /// Picks the author, and proves that everyone involved is locked in.
@@ -536,7 +652,14 @@ impl Runner<'_> {
                         self.crew.say(&format!("  unusable review: {e:#}"));
                         review = self.crew.review(name, self.task, &self.workspace, changes);
                     }
-                    let review = review.with_context(|| format!("{name} gave no usable review"))?;
+                    let review = match review {
+                        Ok(review) => review,
+                        Err(e) => {
+                            let name = name.clone();
+                            self.replace_reviewer(case, &name, &e)?;
+                            continue;
+                        }
+                    };
                     self.crew.say(&format!("  {name}: {:?}", review.verdict));
                     if review.verdict == Verdict::Reject {
                         let text = format!(
