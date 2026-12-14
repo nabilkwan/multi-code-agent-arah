@@ -9,7 +9,7 @@ Create a new public repo, such as `arah-pilot`, with a README so it has a `main`
 ## 2. The GitHub App
 
 1. Open GitHub → Settings → Developer settings → GitHub Apps → **New GitHub App**.
-2. Name it, for example `arah-integrator-<you>`. Homepage URL: this repo's address. Untick **Webhook → Active**.
+2. Name it, for example `arah-integrator-<you>`. Homepage URL: the GitHub address of this repo (`multi-code-agent-arah`) or of your pilot repo. It is only shown on the App's public page and changes nothing about what the App can do. Untick **Webhook → Active**.
 3. **Repository permissions:** Contents *Read and write*, Pull requests *Read and write*, Metadata *Read-only*. Leave everything else at *No access*: in particular not Administration (it could change the rules) and not Workflows (it could change CI).
 4. **Where can this GitHub App be installed?** *Only on this account*. Create it.
 5. Note the **App ID** at the top of its page.
