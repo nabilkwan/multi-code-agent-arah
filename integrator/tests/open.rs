@@ -19,6 +19,8 @@ struct Fake {
     /// What GitHub would say about each pull request; asking about one it does not know fails.
     states: Mutex<BTreeMap<u64, State>>,
     asked: Mutex<Vec<u64>>,
+    /// Makes the next pull request fail to open, as if GitHub were down.
+    down: Mutex<bool>,
 }
 
 impl Forge for Fake {
@@ -37,6 +39,9 @@ impl Forge for Fake {
     }
 
     fn open_pull(&self, pull: &Pull) -> Result<PullRef> {
+        if std::mem::take(&mut *self.down.lock().unwrap()) {
+            anyhow::bail!("GitHub is down");
+        }
         let mut opened = self.opened.lock().unwrap();
         opened.push(pull.clone());
         let number = opened.len() as u64;
@@ -164,6 +169,7 @@ impl World {
                 opened: Mutex::default(),
                 states: Mutex::default(),
                 asked: Mutex::default(),
+                down: Mutex::default(),
             },
             temp,
             base,
@@ -448,4 +454,33 @@ fn sync_asks_only_about_open_pull_requests_and_saves_the_answer() {
     world.fake.states.lock().unwrap().clear();
     track::sync(&runs, &forge).unwrap();
     assert_eq!(*world.fake.asked.lock().unwrap(), [1, 1]);
+}
+
+#[test]
+fn a_pull_request_that_failed_to_open_is_opened_on_the_next_try() {
+    let world = World::new();
+    *world.fake.down.lock().unwrap() = true;
+    assert!(world.open(true).is_err());
+    let branch = "arah/20261210-010000.000";
+    let pushed = git(&world.fake.remote, &["rev-parse", branch]);
+
+    let opened = world.open(true).unwrap();
+    assert_eq!(opened.url.as_deref(), Some("https://github.example/pull/1"));
+    assert_eq!(opened.commit, pushed);
+    assert_eq!(git(&world.fake.remote, &["rev-parse", branch]), pushed);
+    let run = world.temp.path().join("runs/20261210-010000.000");
+    assert_eq!(track::load(&run).unwrap().unwrap().commit, pushed);
+    assert_eq!(world.fake.opened.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_branch_with_other_work_is_never_used() {
+    let world = World::new();
+    let branch = "arah/20261210-010000.000";
+    let other = git(&world.fake.remote, &["rev-parse", "main"]);
+    git(&world.fake.remote, &["branch", branch, &other]);
+    let error = format!("{:#}", world.open(true).unwrap_err());
+    assert!(error.contains("already exists"), "{error}");
+    assert_eq!(git(&world.fake.remote, &["rev-parse", branch]), other);
+    assert!(world.fake.opened.lock().unwrap().is_empty());
 }

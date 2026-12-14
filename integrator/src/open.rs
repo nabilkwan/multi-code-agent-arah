@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::forge::{Forge, Pull, State};
 use crate::record::RunRecord;
@@ -26,6 +26,12 @@ pub fn open(forge: &dyn Forge, repo: &Path, run: &Path, base: &str, push: bool) 
         .with_context(|| format!("cannot read {}", file.display()))?;
     let record = RunRecord::parse(&text)?;
     let content = record.approved_content()?;
+    if let Some(tracked) = track::load(run)? {
+        bail!(
+            "a pull request for this run already exists: {}",
+            tracked.url
+        );
+    }
     git::ensure_object(repo, &record.base, "commit")?;
     // The approved tree lived in the balancer's own store, so it is rebuilt from the patch.
     git::rebuild(repo, &record.base, &run.join("change.patch"), content)?;
@@ -51,7 +57,18 @@ pub fn open(forge: &dyn Forge, repo: &Path, run: &Path, base: &str, push: bool) 
         url: None,
     };
     if push {
-        git::push_new(repo, &forge.remote()?, &opened.commit, &opened.branch)?;
+        let remote = forge.remote()?;
+        // A push whose pull request failed to open is picked up again, if it holds this run's work.
+        match git::remote_head(repo, &remote, &opened.branch)? {
+            Some(pushed) if git::holds(repo, &remote, &pushed, content, &record.base)? => {
+                opened.commit = pushed;
+            }
+            Some(_) => bail!(
+                "the branch {} already exists with other work",
+                opened.branch
+            ),
+            None => git::push_new(repo, &remote, &opened.commit, &opened.branch)?,
+        }
         let pull = forge.open_pull(&opened.pull)?;
         let tracked = Tracked {
             repo: pull.repo,
