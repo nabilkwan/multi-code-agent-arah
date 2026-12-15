@@ -45,8 +45,14 @@ pub fn sync(
     runs: &Path,
     ask: &dyn Fn(&Tracked) -> Result<State>,
 ) -> Result<Vec<(String, Tracked)>> {
-    let mut folders: Vec<_> = std::fs::read_dir(runs)
-        .with_context(|| format!("cannot read {}", runs.display()))?
+    let entries = match std::fs::read_dir(runs) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(e).with_context(|| format!("cannot read {}", runs.display()));
+        }
+    };
+    let mut folders: Vec<_> = entries
         .filter_map(|entry| entry.ok().map(|e| e.path()))
         .filter(|path| path.is_dir())
         .collect();
