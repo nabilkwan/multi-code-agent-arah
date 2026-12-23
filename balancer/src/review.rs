@@ -296,7 +296,7 @@ impl Case {
         Ok(())
     }
 
-    /// Notes that an author failed and another one starts over.
+    /// Notes that an agent failed and another one took over its part.
     pub fn replaced(&mut self, agent: &str, why: &str) {
         self.history.push(Event::Replaced {
             agent: agent.to_string(),
@@ -457,10 +457,14 @@ impl Case {
         Ok(())
     }
 
-    /// Nobody qualifies to settle the dispute, so the user must.
-    pub fn no_judge(&mut self) -> Result<()> {
+    /// Nobody is left to settle the dispute, so the user must. Takes the judges that failed, and why.
+    pub fn no_judge(&mut self, failed: &[(String, String)]) -> Result<()> {
         ensure!(self.status == Status::Judge, "there is no dispute");
-        self.status = Status::Stuck("a disputed rejection needs your decision".into());
+        let mut why = "a disputed rejection needs your decision".to_string();
+        for (judge, reason) in failed {
+            why += &format!("; {judge} could not judge it: {reason}");
+        }
+        self.status = Status::Stuck(why);
         Ok(())
     }
 
@@ -711,7 +715,7 @@ mod tests {
         let mut case = started(Risk::Normal, vec![mid("a")]);
         case.review("a", "v1", reject()).unwrap();
         case.dispute("r").unwrap();
-        case.no_judge().unwrap();
+        case.no_judge(&[]).unwrap();
         assert!(matches!(case.status(), Status::Stuck(_)));
     }
 

@@ -15,15 +15,15 @@ fn two(write: Act) -> World {
 }
 
 /// Writes the goal's text to the goal's file.
-const OBEY: Act = |c| {
+pub const OBEY: Act = |c| {
     let (file, text) = c.find("PUT ").split_once(' ').unwrap();
     c.put(file, text)
 };
 
 /// A task as its id, the file it may change, its goal and anything else.
-type Step<'a> = (&'a str, &'a str, &'a str, &'a str);
+pub type Step<'a> = (&'a str, &'a str, &'a str, &'a str);
 
-fn run(world: &World, authors: usize, steps: &[Step]) -> Ended {
+pub fn run(world: &World, authors: usize, steps: &[Step]) -> Ended {
     let mut text = String::new();
     for (id, file, goal, extra) in steps {
         text += &format!(
@@ -48,8 +48,8 @@ fn run(world: &World, authors: usize, steps: &[Step]) -> Ended {
     ended
 }
 
-const ONE: Step = ("one", "src/b.txt", "PUT src/b.txt 1", "");
-const TWO: Step = ("two", "src/c.txt", "PUT src/c.txt 2", "");
+pub const ONE: Step = ("one", "src/b.txt", "PUT src/b.txt 1", "");
+pub const TWO: Step = ("two", "src/c.txt", "PUT src/c.txt 2", "");
 
 /// Waits for others to arrive, so that work can only finish if it is done at the same time.
 struct Meeting {
@@ -244,15 +244,23 @@ fn work_that_stays_broken_when_combined_is_left_out() {
 
 #[test]
 fn trouble_in_one_task_stops_only_that_task() {
-    let failures: [Act; 2] = [USELESS, |_| panic!("on purpose")];
-    for failure in failures {
+    // An agent that fails is replaced; a crash of the balancer itself ends the task.
+    let failures: [(Act, std::result::Result<(), String>, &str); 2] = [
+        (USELESS, Ok(()), "?? src/b.txt\n?? src/c.txt\n"),
+        (
+            |_| panic!("on purpose"),
+            Err("1 of 2 tasks were not finished".into()),
+            "?? src/c.txt\n",
+        ),
+    ];
+    for (failure, result, status) in failures {
         let world = World::new()
             .agent("ann", "medium", 0.9, [failure, YES, USELESS])
             .agent("rob", "medium", 0.6, [OBEY, YES, USELESS])
             .agent("jo", "medium", 0.3, [OBEY, YES, USELESS]);
         let ended = run(&world, 2, &[ONE, TWO]);
-        assert_eq!(ended.result, Err("1 of 2 tasks were not finished".into()));
-        assert_eq!(ended.status, "?? src/c.txt\n");
+        assert_eq!(ended.result, result);
+        assert_eq!(ended.status, status);
     }
 }
 

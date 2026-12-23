@@ -2,6 +2,8 @@
 
 #[path = "team/parallel.rs"]
 mod parallel;
+#[path = "team/trouble.rs"]
+mod trouble;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -13,7 +15,7 @@ use anyhow::{Result, bail};
 use balancer::agent::Request;
 use balancer::checks::Outcome;
 use balancer::config::{Agent, Config};
-use balancer::outside::Outside;
+use balancer::outside::{Connection, Outside};
 use balancer::report::{self, Report};
 use balancer::run;
 use balancer::store::Store;
@@ -111,6 +113,10 @@ struct Stage {
     agents: BTreeMap<String, Skills>,
     check: fn(&Path) -> bool,
     escapes: bool,
+    /// An agent whose lock test cannot be done.
+    broken: Option<&'static str>,
+    /// What each look at the connection finds, last one first. It is fine after that.
+    connections: Mutex<Vec<Connection>>,
     asked: Mutex<Vec<(String, String)>>,
     busy: Mutex<BTreeSet<String>>,
 }
@@ -149,9 +155,17 @@ impl Outside for Stage {
         act(&call)
     }
 
-    fn lock_test(&self, _: &str, _: &Agent) -> Result<Vec<String>> {
+    fn lock_test(&self, name: &str, _: &Agent) -> Result<Vec<String>> {
+        if self.broken == Some(name) {
+            bail!("the sandbox did not start");
+        }
         let problem = self.escapes.then(|| "can see files".to_string());
         Ok(problem.into_iter().collect())
+    }
+
+    fn connection(&self, _: &Agent) -> Connection {
+        let found = self.connections.lock().unwrap().pop();
+        found.unwrap_or(Connection::Fine)
     }
 
     fn check(&self, _: &Project, workspace: &Workspace, change: &str) -> Result<Vec<Outcome>> {
@@ -203,6 +217,8 @@ impl World {
                         .contains("hello")
                 },
                 escapes: false,
+                broken: None,
+                connections: Mutex::default(),
                 asked: Mutex::default(),
                 busy: Mutex::default(),
             },

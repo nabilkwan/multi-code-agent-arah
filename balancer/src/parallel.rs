@@ -12,7 +12,7 @@ use crate::outside::Outside;
 use crate::plan::{Plan, Step};
 use crate::record::TaskRecord;
 use crate::record::Usage;
-use crate::run::{Done, Outcome, Team, warn};
+use crate::run::{Author, Done, Outcome, Team, warn};
 use crate::score::Selector;
 use crate::store::{Snapshot, Store};
 
@@ -153,7 +153,8 @@ pub fn run(
 
 fn work(team: &Team, step: &Step, snapshot: &Snapshot, author: &str) -> Result<Done> {
     let folder = team.folder.join(&step.id);
-    team.work(&step.task, Some(&step.id), folder, snapshot, Some(author))
+    let author = Author::Suggested(author);
+    team.work(&step.task, Some(&step.id), folder, snapshot, author)
 }
 
 fn running(states: &[State]) -> impl Iterator<Item = &String> {
@@ -198,7 +199,7 @@ fn pick_author(
     }
     let selector = Selector {
         config: &config,
-        readings: &snapshot.readings,
+        readings: &team.available(snapshot),
         last_picked: &team.store.last_picked(),
         now: Timestamp::now(),
         risk: inspect::expected_risk(&step.task, &team.project)

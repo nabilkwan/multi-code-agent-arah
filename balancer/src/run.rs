@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::agent::Request;
 use crate::config::{Config, Level, Risk, Role};
-use crate::outside::Outside;
+use crate::outside::{Connection, Outside};
 use crate::prompts::PATCH_FILE;
 use crate::record::{self, Landed, RunRecord, TaskRecord, Usage};
 use crate::review::{Case, Person, Review, Status, Verdict};
@@ -36,6 +36,8 @@ const PATCH: &str = "change.patch";
 const UNAPPROVED: &str = "unapproved.patch";
 /// A last resort against an endless loop.
 const MAX_CALLS: u32 = 20;
+/// How often one step is asked again because the connection dropped.
+const MAX_DROPS: u32 = 3;
 
 /// An agent did not answer: it crashed, timed out or ran out of credits. Another agent can take
 /// over its part.
@@ -50,6 +52,41 @@ impl std::fmt::Display for AgentFailed {
 
 fn failed_agent(error: &anyhow::Error) -> Option<&str> {
     error.downcast_ref::<AgentFailed>().map(|a| a.0.as_str())
+}
+
+/// The internet stayed away. No other agent could do better, so nobody is replaced.
+#[derive(Debug)]
+struct Offline;
+
+impl std::fmt::Display for Offline {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "the internet connection was lost and did not come back")
+    }
+}
+
+impl std::error::Error for Offline {}
+
+/// The author changed nothing. It may be out of credits, or there may be nothing to do, so it is
+/// only kept out of this task.
+#[derive(Debug)]
+struct Idle;
+
+impl std::fmt::Display for Idle {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "changed nothing, twice")
+    }
+}
+
+impl std::error::Error for Idle {}
+
+/// Who should write a task.
+#[derive(Clone, Copy)]
+pub enum Author<'a> {
+    Best,
+    /// The balancer's own pick; someone else may take over.
+    Suggested(&'a str),
+    /// The user's choice, so nobody else may write.
+    Only(&'a str),
 }
 
 pub enum Outcome {
@@ -164,8 +201,26 @@ impl Crew<'_> {
             Err(e) => format!("{e:#}"),
         };
         let file = format!("{:02}-{job}-{name}.txt", self.calls);
-        std::fs::write(self.folder.join(file), format!("{prompt}\n----\n{said}"))?;
+        let kept = std::fs::write(self.folder.join(file), format!("{prompt}\n----\n{said}"));
+        warn(kept.map_err(Into::into));
         result.context(AgentFailed(name.to_string()))
+    }
+
+    /// After a failure, whether to ask the same agent again because the connection had dropped.
+    fn came_back(&self, name: &str, drops: &mut u32) -> Result<bool> {
+        let agent = self.config.agents.get(name).context("unknown agent")?;
+        if *drops >= MAX_DROPS {
+            return Ok(false);
+        }
+        match self.outside.connection(agent) {
+            Connection::Fine => Ok(false),
+            Connection::Restored => {
+                *drops += 1;
+                self.say(&format!("  the connection is back; asking {name} again"));
+                Ok(true)
+            }
+            Connection::Lost => Err(Offline.into()),
+        }
     }
 
     /// Shows an agent the change in a fresh, read-only copy.
@@ -183,7 +238,13 @@ impl Crew<'_> {
         let mut patch = std::fs::File::create_new(tree.join(PATCH_FILE))
             .with_context(|| format!("the project may not have a file named {PATCH_FILE}"))?;
         patch.write_all(changes.patch.as_bytes())?;
-        self.ask(name, job, prompt, &tree, Access::ReadOnly)
+        let mut drops = 0;
+        loop {
+            let result = self.ask(name, job, prompt, &tree, Access::ReadOnly);
+            if result.is_ok() || !self.came_back(name, &mut drops)? {
+                return result;
+            }
+        }
     }
 
     fn review(
@@ -274,7 +335,7 @@ impl<'a> Team<'a> {
         id: Option<&str>,
         folder: PathBuf,
         snapshot: &Snapshot,
-        author: Option<&str>,
+        author: Author,
     ) -> Result<Done> {
         let started = Timestamp::now();
         make_folder(&folder)?;
@@ -299,15 +360,16 @@ impl<'a> Team<'a> {
             reviewers: Vec::new(),
             change: None,
             landed: None,
+            replaced: Vec::new(),
         };
         runner.crew.say(&format!("Task: {}", task.title));
         let mut case = None;
         let key = id.unwrap_or_default();
-        let mut replaced: Vec<(String, String)> = Vec::new();
+        let mut idle = false;
         let result = loop {
             let person = match runner.start(author) {
                 Ok(person) => person,
-                Err(e) => match replaced.last() {
+                Err(e) => match runner.replaced.last() {
                     Some((gone, why)) => {
                         break Err(
                             e.context(format!("{gone} failed and nobody can take over: {why}"))
@@ -318,7 +380,7 @@ impl<'a> Team<'a> {
             };
             self.note(key, TaskRecord::begun(id, &task.title, person.clone()));
             let case = case.insert(Case::new(person));
-            for (agent, why) in &replaced {
+            for (agent, why) in &runner.replaced {
                 case.replaced(agent, why);
             }
             match runner.work(case) {
@@ -334,7 +396,23 @@ impl<'a> Team<'a> {
                     if let Err(e) = runner.start_over() {
                         break Err(e);
                     }
-                    replaced.push((gone, why));
+                    runner.replaced.push((gone, why));
+                }
+                Err(e) if e.is::<Idle>() && idle => {
+                    let why = "two authors changed nothing, so the task may already be done";
+                    break Ok(Outcome::Stopped(why.into()));
+                }
+                Err(e) if e.is::<Idle>() => {
+                    idle = true;
+                    let gone = runner.author.clone();
+                    runner
+                        .crew
+                        .say(&format!("  {gone} {e}; another author starts over"));
+                    runner.readings.remove(&gone);
+                    if let Err(e) = runner.start_over() {
+                        break Err(e);
+                    }
+                    runner.replaced.push((gone, e.to_string()));
                 }
                 result => break result,
             }
@@ -342,11 +420,9 @@ impl<'a> Team<'a> {
         let outcome = result.unwrap_or_else(|e| Outcome::Stopped(format!("{e:#}")));
 
         let approved = matches!(outcome, Outcome::Approved(_));
-        if let Some(changes) = &runner.change {
-            let name = if approved { PATCH } else { UNAPPROVED };
-            let path = runner.crew.folder.join(name);
-            let patch = runner.workspace.patch(&changes.id);
-            warn(patch.and_then(|patch| Ok(std::fs::write(path, patch)?)));
+        let saved = runner.save_change(if approved { PATCH } else { UNAPPROVED });
+        if approved && saved {
+            let _ = std::fs::remove_file(runner.crew.folder.join(UNAPPROVED));
         }
         let approval = case.as_ref().and_then(Case::approval);
         let landed = match (&outcome, approval, runner.landed) {
@@ -431,7 +507,7 @@ impl<'a> Team<'a> {
     }
 
     /// The readings of agents that have not failed in this run.
-    fn available(&self, snapshot: &Snapshot) -> BTreeMap<String, Reading> {
+    pub fn available(&self, snapshot: &Snapshot) -> BTreeMap<String, Reading> {
         let out = lock(&self.out);
         let mut readings = snapshot.readings.clone();
         readings.retain(|name, _| !out.contains(name));
@@ -493,6 +569,7 @@ pub fn run(
     let snapshot = store.snapshot(config, true)?;
     snapshot.warn();
     let folder = team.folder.clone();
+    let author = author.map_or(Author::Best, Author::Only);
     let done = team.work(task, None, folder, &snapshot, author)?;
     let after = store.snapshot(config, true)?;
     warn(team.record_picks(&done));
@@ -530,9 +607,38 @@ struct Runner<'a> {
     change: Option<Changes>,
     /// What the approved change started from and became, once it is part of the result.
     landed: Option<(String, String)>,
+    /// Agents that failed before the current author started, and why.
+    replaced: Vec<(String, String)>,
 }
 
 impl Runner<'_> {
+    /// Keeps the current change in the run's folder, and says whether that worked.
+    fn save_change(&self, name: &str) -> bool {
+        let Some(changes) = &self.change else {
+            return false;
+        };
+        let path = self.crew.folder.join(name);
+        // A full disk must not damage a patch that is already there.
+        let temp = path.with_extension("tmp");
+        let saved = self.workspace.patch(&changes.id).and_then(|patch| {
+            std::fs::write(&temp, patch)?;
+            Ok(std::fs::rename(&temp, &path)?)
+        });
+        let worked = saved.is_ok();
+        warn(saved);
+        worked
+    }
+
+    /// Proves that an agent is locked in, or leaves it out and says why.
+    fn is_fit(&mut self, name: &str) -> std::result::Result<(), String> {
+        self.crew.lock_test(name).map_err(|e| {
+            let why = text::clean(&format!("{e:#}"));
+            self.crew.say(&format!("  {name} is left out: {why}"));
+            self.take_out(name);
+            why
+        })
+    }
+
     fn selector(&self, risk: Risk) -> Selector<'_> {
         Selector {
             config: self.crew.config,
@@ -575,8 +681,11 @@ impl Runner<'_> {
                 continue;
             }
             let person = self.person(&candidate.name)?;
+            if let Err(why) = self.is_fit(&candidate.name) {
+                case.replaced(&candidate.name, &why);
+                continue;
+            }
             if case.replace_reviewer(gone, person, &why).is_ok() {
-                self.crew.lock_test(&candidate.name)?;
                 self.crew.say(&format!(
                     "  {gone} failed; {} reviews instead",
                     candidate.name
@@ -588,18 +697,51 @@ impl Runner<'_> {
         bail!("{gone} gave no usable review, and nobody else may review it: {why}")
     }
 
-    /// Picks the author, and proves that everyone involved is locked in.
-    fn start(&mut self, wanted: Option<&str>) -> Result<Person> {
+    /// Picks the author, and proves that everyone involved is locked in. Agents that are not are
+    /// left out and the pick is made again.
+    fn start(&mut self, wanted: Author) -> Result<Person> {
         let risk = inspect::expected_risk(self.task, &self.team.project)?;
+        loop {
+            let (author, reviewers) = self.choose(wanted, risk)?;
+            self.crew.say(&format!("Author: {author}"));
+            self.crew.say(&format!(
+                "Reviewers: {} ({risk:?} risk)",
+                reviewers.join(", ")
+            ));
+            let everyone: Vec<String> = std::iter::once(&author)
+                .chain(&reviewers)
+                .cloned()
+                .collect();
+            let unfit = everyone
+                .into_iter()
+                .find_map(|name| self.is_fit(&name).err().map(|why| (name, why)));
+            if let Some(unfit) = unfit {
+                self.replaced.push(unfit);
+                continue;
+            }
+            self.author = author;
+            self.reviewers = reviewers;
+            return self.person(&self.author);
+        }
+    }
+
+    fn choose(&self, wanted: Author, risk: Risk) -> Result<(String, Vec<String>)> {
         let selector = self.selector(risk);
-        let (author, reviewers) = match wanted {
-            Some(name) => {
+        let suggested = match wanted {
+            Author::Suggested(name) if selector.check(name, Role::Code, None).is_ok() => selector
+                .reviewers(name)
+                .map(|r| (name.to_string(), Some(r))),
+            _ => None,
+        };
+        let (author, reviewers) = match (suggested, wanted) {
+            (Some(pick), _) => pick,
+            (None, Author::Only(name)) => {
                 selector
                     .check(name, Role::Code, None)
                     .map_err(|why| anyhow::anyhow!("{name}: {why}"))?;
                 (name.to_string(), selector.reviewers(name))
             }
-            None => {
+            (None, _) => {
                 let pick = selector
                     .pick(Role::Code, None)
                     .context("no author with enough reviewers is available")?;
@@ -607,22 +749,12 @@ impl Runner<'_> {
                 (name, Some(pick.reviewers))
             }
         };
-        let reviewers: Vec<String> = reviewers
+        let reviewers = reviewers
             .with_context(|| format!("not enough reviewers for {risk:?} risk"))?
             .into_iter()
             .map(|c| c.name)
             .collect();
-        self.crew.say(&format!("Author: {author}"));
-        self.crew.say(&format!(
-            "Reviewers: {} ({risk:?} risk)",
-            reviewers.join(", ")
-        ));
-        for name in std::iter::once(&author).chain(&reviewers) {
-            self.crew.lock_test(name)?;
-        }
-        self.author = author;
-        self.reviewers = reviewers;
-        self.person(&self.author)
+        Ok((author, reviewers))
     }
 
     fn person(&self, name: &str) -> Result<Person> {
@@ -634,6 +766,7 @@ impl Runner<'_> {
         let mut feedback = Feedback::None;
         let mut dispute = String::new();
         let mut failures = 0;
+        let mut idle = false;
         let mut look_at = Vec::new();
         loop {
             ensure!(self.crew.calls < MAX_CALLS, "too many steps");
@@ -643,17 +776,28 @@ impl Runner<'_> {
                     Written::Submitted(concerns) => look_at = concerns,
                     Written::Disputed(reason) => dispute = reason,
                     Written::Failed(why) => failed = Some(why),
+                    // Some agents say that they are out of credits as if all went well.
+                    Written::Nothing if idle => {
+                        return Err(Idle.into());
+                    }
+                    Written::Nothing => {
+                        idle = true;
+                        failed = Some("nothing was changed".into());
+                    }
                 },
                 Status::Review(waiting) => {
                     let name = waiting.first().context("no reviewer")?;
                     let changes = self.change.as_ref().context("no change")?;
                     let mut review = self.crew.review(name, self.task, &self.workspace, changes);
-                    if let Err(e) = &review {
+                    if let Err(e) = &review
+                        && !e.is::<Offline>()
+                    {
                         self.crew.say(&format!("  unusable review: {e:#}"));
                         review = self.crew.review(name, self.task, &self.workspace, changes);
                     }
                     let review = match review {
                         Ok(review) => review,
+                        Err(e) if e.is::<Offline>() => return Err(e),
                         Err(e) => {
                             let name = name.clone();
                             self.replace_reviewer(case, &name, &e)?;
@@ -708,11 +852,23 @@ impl Runner<'_> {
         }
         let notes = text::tail(&notes, MAX_NOTES);
         let prompt = prompts::author(self.task, notes, may_dispute, &id);
-        let tree = self.workspace.tree();
-        let said = self
-            .crew
-            .ask(&self.author, "write", &prompt, tree, Access::Writable)?;
+        let before = self.workspace.changes()?.id;
+        let mut drops = 0;
+        let said = loop {
+            let tree = self.workspace.tree();
+            let result = self
+                .crew
+                .ask(&self.author, "write", &prompt, tree, Access::Writable);
+            if result.is_ok() || !self.crew.came_back(&self.author, &mut drops)? {
+                break result?;
+            }
+            // Without the half-done work.
+            self.workspace = self.workspace.fork(self.workspace.base(), &before)?;
+        };
         let changes = self.workspace.changes()?;
+        if changes.list.is_empty() {
+            return Ok(Written::Nothing);
+        }
         if case.was_rejected(&changes.id) {
             return Ok(match text::find_answer::<Dispute>(&said, &id) {
                 Ok(answer) if may_dispute => {
@@ -740,10 +896,21 @@ impl Runner<'_> {
         // Kept even if nobody can review it.
         let id = changes.id.clone();
         self.change = Some(changes);
-        let reviewers = self
-            .selector(report.risk)
-            .reviewers(&self.author)
-            .with_context(|| {
+        self.save_change(UNAPPROVED);
+        let people = self.pick_reviewers(case, &report)?;
+        let mut concerns: Vec<String> = report.concerns.into_iter().collect();
+        if report.risk == Risk::High && people.iter().all(|p| p.level != Level::High) {
+            concerns.push("high risk, but no reviewer has a high skill level".into());
+        }
+        case.submit(&id, report.risk, people)?;
+        Ok(Written::Submitted(concerns))
+    }
+
+    /// Reviewers for what the change turned out to be, all proven to be locked in.
+    fn pick_reviewers(&mut self, case: &mut Case, report: &inspect::Report) -> Result<Vec<Person>> {
+        'pick: loop {
+            let picked = self.selector(report.risk).reviewers(&self.author);
+            let picked = picked.with_context(|| {
                 let concerns: Vec<String> = report.concerns.iter().cloned().collect();
                 let why = if report.risk != Risk::High {
                     "none from another model family".to_string()
@@ -754,20 +921,19 @@ impl Runner<'_> {
                 };
                 format!("not enough reviewers for {:?} risk ({why})", report.risk)
             })?;
-        let mut people = Vec::new();
-        for reviewer in reviewers {
-            if !self.reviewers.contains(&reviewer.name) {
-                self.crew.lock_test(&reviewer.name)?;
-                self.reviewers.push(reviewer.name.clone());
+            let mut people = Vec::new();
+            for reviewer in picked {
+                if let Err(why) = self.is_fit(&reviewer.name) {
+                    case.replaced(&reviewer.name, &why);
+                    continue 'pick;
+                }
+                if !self.reviewers.contains(&reviewer.name) {
+                    self.reviewers.push(reviewer.name.clone());
+                }
+                people.push(self.person(&reviewer.name)?);
             }
-            people.push(self.person(&reviewer.name)?);
+            return Ok(people);
         }
-        let mut concerns: Vec<String> = report.concerns.into_iter().collect();
-        if report.risk == Risk::High && people.iter().all(|p| p.level != Level::High) {
-            concerns.push("high risk, but no reviewer has a high skill level".into());
-        }
-        case.submit(&id, report.risk, people)?;
-        Ok(Written::Submitted(concerns))
     }
 
     /// Adds the approved change to everyone's work. If they do not fit together, says why.
@@ -806,16 +972,45 @@ impl Runner<'_> {
         )))
     }
 
+    /// Asks the best judge the rules allow, and the next one if that fails.
     fn settle(&mut self, case: &mut Case, reason: &str) -> Result<()> {
-        let judge = self
-            .selector(Risk::Normal)
-            .rank(Role::Review, Some(&self.author))
-            .into_iter()
-            .find(|c| self.person(&c.name).is_ok_and(|p| case.may_judge(&p)));
-        let Some(judge) = judge else {
-            return case.no_judge();
-        };
-        self.crew.lock_test(&judge.name)?;
+        let mut failed: Vec<(String, String)> = Vec::new();
+        loop {
+            let judge = self
+                .selector(Risk::Normal)
+                .rank(Role::Review, Some(&self.author))
+                .into_iter()
+                .filter_map(|c| self.person(&c.name).ok())
+                .find(|p| case.may_judge(p));
+            let Some(judge) = judge else {
+                return case.no_judge(&failed);
+            };
+            if let Err(why) = self.is_fit(&judge.name) {
+                failed.push((judge.name, why));
+                continue;
+            }
+            match self.ask_judge(case, &judge, reason) {
+                Ok(ruling) => {
+                    for (gone, why) in &failed {
+                        case.replaced(gone, why);
+                    }
+                    let side = if ruling.uphold { "reviewer" } else { "author" };
+                    self.crew
+                        .say(&format!("  {} sides with the {side}", judge.name));
+                    return case.judge(&judge, ruling.uphold, &text::clean(&ruling.reason));
+                }
+                Err(e) if e.is::<Offline>() => return Err(e),
+                Err(e) => {
+                    let why = text::clean(&format!("{e:#}"));
+                    self.crew.say(&format!("  no ruling: {why}"));
+                    self.take_out(&judge.name);
+                    failed.push((judge.name, why));
+                }
+            }
+        }
+    }
+
+    fn ask_judge(&mut self, case: &Case, judge: &Person, reason: &str) -> Result<Ruling> {
         let id = text::secret_id()?;
         let reason = text::tail(reason, 4000);
         let prompt = prompts::judge(self.task, case.findings(), reason, &id);
@@ -823,13 +1018,8 @@ impl Runner<'_> {
         let said = self
             .crew
             .ask_about(&judge.name, "judge", &prompt, &self.workspace, changes)?;
-        let ruling: Ruling = text::find_answer(&said, &id)
-            .with_context(|| format!("{} gave no usable ruling", judge.name))?;
-        let side = if ruling.uphold { "reviewer" } else { "author" };
-        self.crew
-            .say(&format!("  {} sides with the {side}", judge.name));
-        let judge = self.person(&judge.name)?;
-        case.judge(&judge, ruling.uphold, &text::clean(&ruling.reason))
+        text::find_answer(&said, &id)
+            .with_context(|| format!("{} gave no usable ruling", judge.name))
     }
 }
 
@@ -853,6 +1043,7 @@ enum Written {
     Submitted(Vec<String>),
     Disputed(String),
     Failed(String),
+    Nothing,
 }
 
 fn new_folder(store: &Store, kind: &str) -> Result<PathBuf> {
@@ -908,7 +1099,10 @@ pub fn examine(
     let mut marks = exam::Marks::default();
     for case in cases {
         let paper = case.paper()?;
-        let review = crew.review(name, &paper.task, &paper.workspace, &paper.changes);
+        let review = match crew.review(name, &paper.task, &paper.workspace, &paper.changes) {
+            Err(e) if e.is::<Offline>() => return Err(e),
+            review => review,
+        };
         let right = review.as_ref().is_ok_and(|r| case.is_right(r));
         let mark = match &review {
             Ok(_) if right => "right".to_string(),
