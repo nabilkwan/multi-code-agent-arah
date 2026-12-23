@@ -27,7 +27,11 @@ If your config is from Phase 1, add a `level` to each agent, as in [config.examp
 
 `run` and `parallel` never commit. Approved work is left uncommitted in your project; everything else stays out of it. What the agents said is kept in `~/.local/state/balancer`, with a `run.json` for each run that says who wrote, approved or rejected each task, why any task stopped, and each agent's share of credits before and after the run.
 
-**When an agent fails** (it crashes, times out or runs out of credits), it is left out for the rest of the run. Another author starts the task over from a clean copy, or another reviewer takes over the review under the same rules; the run record notes each takeover. An author you chose with `--author` is not replaced. If the balancer itself is stopped, `run.json` already says which task was going and who was writing it, and `balancer report` counts the run as unfinished.
+**When an agent fails** (it crashes, times out, runs out of credits or does not pass its lock test), it is left out for the rest of the run, in every task. An author that changes nothing twice is only left out of that task; if a second author changes nothing either, the task stops, because it may already be done. Another author starts the task over from a clean copy, or another reviewer or judge takes over under the same rules; the run record notes each takeover. An author you chose with `--author` is not replaced. If no judge is left, the task stops and the dispute is yours to decide.
+
+**When the internet drops**, the balancer waits up to 10 minutes and asks the same agent again. If it stays away, the task stops and nobody is blamed.
+
+**When the balancer itself is stopped**, your project is untouched and `run.json` says which task was going and who was writing it; `balancer report` counts the run as unfinished. Work that passed the checks is already in the run's folder: `unapproved.patch` if it was still in review, `change.patch` if it was approved. There is no resume; start the run again, or apply a patch yourself with `git apply`.
 
 `parallel` takes a plan with several tasks ([example](docs/plan.example.toml)). Tasks that might share a file take turns, and a task waits until the ones it `needs` are approved. Approved work is combined one task at a time and checked again. If a task stops, finished work is kept and the tasks that need it are skipped. `--authors` sets how many tasks run at once (1 to 4, normally 2).
 

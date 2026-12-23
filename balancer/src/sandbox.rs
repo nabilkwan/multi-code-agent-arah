@@ -194,6 +194,15 @@ fn hosts(kind: ReaderKind) -> &'static [&'static str] {
     }
 }
 
+/// The server an agent cannot do without.
+pub fn server(kind: ReaderKind) -> &'static str {
+    match kind {
+        ReaderKind::Claude => "api.anthropic.com",
+        ReaderKind::Antigravity => "cloudcode-pa.googleapis.com",
+        ReaderKind::Kiro => "runtime.us-east-1.kiro.dev",
+    }
+}
+
 pub fn find_binary(name: &str) -> Result<PathBuf> {
     let found = if name.contains('/') {
         Some(PathBuf::from(name))
